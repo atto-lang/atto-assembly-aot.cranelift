@@ -101,6 +101,15 @@ fn binary(b: &mut FunctionBuilder<'_>, n: u8, x: Value, y: Value) -> Result<Valu
 }
 
 pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    compile_with_limit(bytes, 256)
+}
+
+/// Trusted deployment policy may restrict the accessible prefix of v3 memory.
+/// The physical stack allocation remains 256 bytes. Charge the full allocation.
+/// Cache artifacts by both module identity and limit.
+pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
+    if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
+    let max_offset = limit - 4;
     use Step::*;
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
@@ -165,7 +174,7 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
                 Store | Load => {
                     let value = if matches!(op,Store) { Some(stack.pop().ok_or("store")?) } else { None };
                     let addr = stack.pop().ok_or("addr")?;
-                    let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,addr,252);
+                    let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,addr,i64::from(max_offset));
                     guard(&mut b,bad,3);
                     let base = b.ins().stack_addr(ptr,frame.ok_or("memory")?.0,0);
                     let offset = if ptr == types::I32 { addr } else { b.ins().uextend(ptr,addr) };
@@ -192,4 +201,12 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     #[test] fn rejects_invalid() { assert!(compile(b"ATAB\0\x02\xff").is_err()); }
+}
+
+#[test]
+fn deployment_limits() {
+    let module = b"ATAB\x03\x01\0\0\x01\0\x01\0\0\0\0\x30\xff";
+    for limit in [0, 3, 4, 128, 256, 257, u32::MAX] {
+        assert_eq!(compile_with_limit(module, limit).is_ok(), (4..=256).contains(&limit));
+    }
 }
