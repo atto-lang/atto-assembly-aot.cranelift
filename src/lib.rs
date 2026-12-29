@@ -24,10 +24,16 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
         for op in ops {
             match op {
                 atto_assembly::Op::Const(n) => stack.push(b.ins().iconst(types::I32, i64::from(n))),
-                atto_assembly::Op::Add => {
+                op @ (atto_assembly::Op::Add | atto_assembly::Op::Sub | atto_assembly::Op::Mul | atto_assembly::Op::And | atto_assembly::Op::Or | atto_assembly::Op::Xor) => {
                     let rhs = stack.pop().ok_or("underflow")?;
                     let lhs = stack.pop().ok_or("underflow")?;
-                    stack.push(b.ins().iadd(lhs, rhs));
+                    use atto_assembly::Op;
+                    stack.push(match op {
+                        Op::Add => b.ins().iadd(lhs,rhs), Op::Sub => b.ins().isub(lhs,rhs),
+                        Op::Mul => b.ins().imul(lhs,rhs), Op::And => b.ins().band(lhs,rhs),
+                        Op::Or => b.ins().bor(lhs,rhs), Op::Xor => b.ins().bxor(lhs,rhs),
+                        _ => return Err("opcode".into()),
+                    });
                 }
                 atto_assembly::Op::Return => {
                     let v = stack.pop().ok_or("missing result")?;
