@@ -192,3 +192,4 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     #[test] fn rejects_invalid() { assert!(compile(b"ATAB\0\x02\xff").is_err()); }
+}
