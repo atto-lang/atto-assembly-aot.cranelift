@@ -3,6 +3,7 @@ use cranelift_codegen::{ir::{types, InstBuilder}, settings::{self, Configurable}
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Module, Linkage};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use sha2::{Digest, Sha256};
 
 use atto_assembly_validator::structured::{self, Rmw, Step, ACTOR_SLOTS};
 fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
@@ -384,6 +385,37 @@ const RESTARTABLE: u32 = 1;
 /// Turns of one actor may overlap. A host that cannot do that refuses the module.
 const CONCURRENT: u32 = 2;
 
+/// Marks the artifact key in a compiled tenant module. The 32-byte key follows it.
+pub const ARTIFACT_MARK: &[u8; 16] = b"ATTO-ARTIFACT-1\0";
+
+/// Key of the module that `compile_tenant_module` builds from these programs here.
+///
+/// It covers every program byte and its position, this compiler and its dependencies, the target and
+/// its CPU features, the guest ABI and the fixed sizes. A host works out the key from the tenant's
+/// programs and refuses a library that carries another one, so a stale or swapped library is caught.
+/// The key is not a signature. A library that something else could have written also needs a digest
+/// or signature that the host trusts.
+pub fn tenant_artifact_key(programs: &[&[u8]]) -> Result<[u8; 32], String> {
+    Ok(artifact_key(programs, object(true)?.isa()))
+}
+
+fn artifact_key(programs: &[&[u8]], isa: &dyn cranelift_codegen::isa::TargetIsa) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    // Each part is preceded by its length, so no two lists of parts run together.
+    let mut part = |bytes: &[u8]| { hash.update((bytes.len() as u64).to_le_bytes()); hash.update(bytes); };
+    part(ARTIFACT_MARK);
+    part(include_bytes!("lib.rs"));
+    part(include_bytes!("../Cargo.toml")); // pins the validator
+    part(cranelift_codegen::VERSION.as_bytes());
+    part(isa.triple().to_string().as_bytes());
+    part(isa.flags().to_string().as_bytes());
+    for flag in isa.isa_flags() { part(flag.to_string().as_bytes()); }
+    for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
+    part(&(programs.len() as u64).to_le_bytes());
+    for program in programs { part(program); }
+    hash.finalize().into()
+}
+
 /// Compile v3, v4 and v5 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
 ///
 /// The object exports `ores_vm_guest_module`. Guest memory is the actor's own state region inside
@@ -400,12 +432,14 @@ const CONCURRENT: u32 = 2;
 /// does. It names actors by slot. The references are in the actor's instance memory, outside the
 /// cage, where no guest load or store can reach them.
 ///
-/// Every program is validated here. The caller must still bind the object to the module digest,
-/// compiler version and target before loading it.
+/// Every program is validated here. The object also exports `atto_artifact_key`, which holds
+/// [`ARTIFACT_MARK`] and the [`tenant_artifact_key`] of these programs. The host must check it before
+/// it loads the linked library.
 pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
     if !(1..=64).contains(&programs.len()) { return Err("program count".into()); }
     if cfg!(target_endian="big") { return Err("little endian required".into()); }
     let mut module = object(true)?;
+    let key = artifact_key(programs, module.isa());
     let ptr = module.target_config().pointer_type();
     if ptr != types::I64 { return Err("tenant cages require a 64-bit target".into()); }
     let mut kinds = vec![0u8; programs.len() * 32];
@@ -503,6 +537,10 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
     let kinds = module.declare_data_in_data(table, &mut data);
     data.write_data_addr(8, kinds, 0);
     module.define_data(header, &data).map_err(|e| e.to_string())?;
+    let receipt = module.declare_data("atto_artifact_key", Linkage::Export, false, false).map_err(|e| e.to_string())?;
+    let mut data = DataDescription::new();
+    data.define([&ARTIFACT_MARK[..], &key].concat().into_boxed_slice());
+    module.define_data(receipt, &data).map_err(|e| e.to_string())?;
     module.finish().emit().map_err(|e| e.to_string())
 }
 
