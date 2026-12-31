@@ -27,16 +27,17 @@ fn tenant_code_masks_every_guest_access() {
 }
 
 /// 4 KiB of memory. Spawns kind 0 into a slot read from memory until it succeeds, then follows a pointer.
-const V4: &[u8] = b"ATAB\x04\x0c\x01\0\0\x01\x01\
-\x27\x01\0\0\0\0\x30\x40\0\x28\x25\
-\x01\0\0\0\0\x30\x30\xff";
+/// Offsets start from a local, because a constant offset may be masked with a folded constant.
+const V4: &[u8] = b"ATAB\x04\x0c\x01\0\x01\x01\x01\x01\
+\x27\x20\0\x30\x40\0\x28\x25\
+\x20\0\x30\x30\xff";
 
 #[test]
 fn v4_needs_a_tenant_vm_and_known_kinds() {
     assert!(compile_tenant_module(&[V4, PEEK]).is_ok());
     assert!(atto_assembly_cranelift::compile(V4).is_err());
     let mut unknown = V4.to_vec();
-    unknown[19] = 2;
+    unknown[17] = 2;
     assert_eq!(compile_tenant_module(&[&unknown, PEEK]).unwrap_err(), "spawn of an unknown kind");
     for end in 0..V4.len() { assert!(compile_tenant_module(&[&V4[..end]]).is_err()); }
 }
