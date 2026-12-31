@@ -105,7 +105,8 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Trusted deployment policy may restrict the accessible prefix of v3 memory.
-/// The physical stack allocation remains 256 bytes. Charge the full allocation.
+/// The physical stack allocation is 260 bytes: 256 guest bytes plus padding that a masked
+/// four-byte access may touch during misspeculation. Charge the full allocation.
 /// Cache artifacts by both module identity and limit.
 pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
@@ -133,10 +134,10 @@ pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
         let mut blocks = Vec::new();
         let mut stack = Vec::new();
         let frame = if bytes[4] == 3 {
-            let mem = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,256,2));
+            let mem = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,260,2));
             let slots = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,1024,2));
             let zero = b.ins().iconst(types::I32,0);
-            for i in 0..64 { b.ins().stack_store(zero,mem,i*4); }
+            for i in 0..65 { b.ins().stack_store(zero,mem,i*4); }
             Some((mem,slots))
         } else { None };
         for op in steps {
@@ -176,6 +177,9 @@ pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
                     let addr = stack.pop().ok_or("addr")?;
                     let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,addr,i64::from(max_offset));
                     guard(&mut b,bad,3);
+                    // The branch alone can be mispredicted. Masking keeps even a speculative
+                    // access inside the 260-byte frame region.
+                    let addr = b.ins().band_imm(addr,255);
                     let base = b.ins().stack_addr(ptr,frame.ok_or("memory")?.0,0);
                     let offset = if ptr == types::I32 { addr } else { b.ins().uextend(ptr,addr) };
                     let p = b.ins().iadd(base,offset);
