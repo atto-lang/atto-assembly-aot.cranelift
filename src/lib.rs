@@ -4,7 +4,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Module, Linkage};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use atto_assembly_validator::structured::{self, Step};
+use atto_assembly_validator::structured::{self, Step, ACTOR_SLOTS};
 fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     if bytes.get(4) == Some(&3) { return structured::plan(bytes); }
     atto_assembly_validator::validate(bytes)?;
@@ -44,7 +44,7 @@ fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     Ok(steps)
 }
 
-use cranelift_codegen::ir::{condcodes::IntCC as CC, AbiParam, MemFlags, StackSlot, StackSlotData, StackSlotKind, Type, Value};
+use cranelift_codegen::ir::{condcodes::IntCC as CC, AbiParam, MemFlags, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value};
 
 /// How a trap leaves the program: a positive status, or its negation for the tenant VM.
 #[derive(Clone, Copy)]
@@ -117,6 +117,7 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Cache artifacts by both module identity and limit.
 pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
+    if bytes.get(4) == Some(&4) { return Err("v4 runs only in a tenant VM".into()); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     if cfg!(target_endian="big") && bytes[4] == 3 { return Err("little endian required".into()); }
@@ -138,9 +139,9 @@ pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
             let mem = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,260,2));
             let zero = b.ins().iconst(types::I32,0);
             for i in 0..65 { b.ins().stack_store(zero,mem,i*4); }
-            Some(Frame { memory: Memory::Stack(mem), slots: slots(&mut b) })
+            Some(Frame { memory: Memory::Stack(mem), max_offset: limit - 4, mask: 255, slots: slots(&mut b), host: None })
         } else { None };
-        let result = body(&mut b, ptr, steps, frame, limit - 4, Abi::Entry)?;
+        let result = body(&mut b, ptr, steps, frame, Abi::Entry)?;
         if checked {
             let out = b.block_params(entry)[0];
             b.ins().store(MemFlags::new(),result,out,0);
@@ -166,15 +167,65 @@ fn object(pic: bool) -> Result<ObjectModule, String> {
 #[derive(Clone, Copy)]
 enum Memory { Stack(StackSlot), Base(Value) }
 #[derive(Clone, Copy)]
-struct Frame { memory: Memory, slots: StackSlot }
+struct Frame {
+    memory: Memory,
+    max_offset: u32,
+    /// Memory size minus one. Four bytes past the memory must also belong to the region.
+    mask: i64,
+    slots: StackSlot,
+    host: Option<Host>,
+}
+
+/// What a tenant turn needs for host calls. None of it is reachable by guest loads and stores.
+#[derive(Clone, Copy)]
+struct Host { api: Value, instance: Value, output: Value, output_ptr: Value, spawn: SigRef, send: SigRef, stop: SigRef }
+
+/// Byte offsets of the calls in `OresVmHostApi`.
+const SEND: i32 = 24;
+const SPAWN: i32 = 32;
+const STOP: i32 = 40;
+
+/// Address of an actor slot. A slot number past the table traps, and the mask keeps a
+/// mispredicted check inside the table.
+fn actor_slot(b: &mut FunctionBuilder<'_>, host: Host, slot: Value, abi: Abi) -> Value {
+    let bad = b.ins().icmp_imm(CC::UnsignedGreaterThanOrEqual,slot,i64::from(ACTOR_SLOTS));
+    guard(b,bad,7,abi);
+    let slot = b.ins().band_imm(slot,i64::from(ACTOR_SLOTS - 1));
+    let slot = b.ins().uextend(types::I64,slot);
+    let offset = b.ins().ishl_imm(slot,3);
+    b.ins().iadd(host.instance,offset)
+}
+
+fn host_call(b: &mut FunctionBuilder<'_>, host: Host, sig: SigRef, field: i32, args: &[Value]) -> Value {
+    let f = b.ins().load(types::I64,MemFlags::trusted(),host.api,field);
+    let call = b.ins().call_indirect(sig,f,args);
+    b.inst_results(call)[0]
+}
+
+/// Call the host about the actor in a slot. An empty slot gives 0 without calling.
+fn with_actor(b: &mut FunctionBuilder<'_>, at: Value, call: impl FnOnce(&mut FunctionBuilder<'_>, Value) -> Value) -> Value {
+    let target = b.ins().load(types::I64,MemFlags::trusted(),at,0);
+    let (some, done) = (b.create_block(), b.create_block());
+    let result = b.append_block_param(done,types::I32);
+    let zero = b.ins().iconst(types::I32,0);
+    b.ins().brif(target,some,&[],done,&[zero]);
+    b.switch_to_block(some);
+    let accepted = call(b,target);
+    let accepted = b.ins().icmp_imm(CC::NotEqual,accepted,0);
+    let accepted = b.ins().uextend(types::I32,accepted);
+    b.ins().jump(done,&[accepted]);
+    b.switch_to_block(done);
+    result
+}
 
 fn slots(b: &mut FunctionBuilder<'_>) -> StackSlot {
     b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,1024,2))
 }
 
-fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<Frame>, max_offset: u32, abi: Abi) -> Result<Value, String> {
+fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<Frame>, abi: Abi) -> Result<Value, String> {
     use Step::*;
     let mut blocks = Vec::new();
+    let mut loops = Vec::new();
     let mut stack = Vec::new();
     for op in steps {
         match op {
@@ -208,15 +259,65 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 b.ins().jump(join,&[]);
                 b.switch_to_block(join);
             }
+            Loop => {
+                let (header, exit) = (b.create_block(), b.create_block());
+                loops.push((header,exit));
+                b.ins().jump(header,&[]);
+                b.switch_to_block(header);
+            }
+            BreakIf => {
+                let cond = stack.pop().ok_or("condition")?;
+                let &(_,exit) = loops.last().ok_or("loop")?;
+                let next = b.create_block();
+                b.ins().brif(cond,exit,&[],next,&[]);
+                b.switch_to_block(next);
+            }
+            EndLoop => {
+                let (header,exit) = loops.pop().ok_or("loop")?;
+                b.ins().jump(header,&[]);
+                b.switch_to_block(exit);
+            }
+            Spawn(kind) => {
+                let host = frame.and_then(|f| f.host).ok_or("host")?;
+                let slot = stack.pop().ok_or("slot")?;
+                let at = actor_slot(b,host,slot,abi);
+                let kind = b.ins().iconst(types::I32,i64::from(kind));
+                let actor = host_call(b,host,host.spawn,SPAWN,&[kind]);
+                // A refused spawn leaves the slot as it was.
+                let old = b.ins().load(types::I64,MemFlags::trusted(),at,0);
+                let kept = b.ins().select(actor,actor,old);
+                b.ins().store(MemFlags::trusted(),kept,at,0);
+                let spawned = b.ins().icmp_imm(CC::NotEqual,actor,0);
+                stack.push(b.ins().uextend(types::I32,spawned));
+            }
+            Send => {
+                let host = frame.and_then(|f| f.host).ok_or("host")?;
+                let value = stack.pop().ok_or("message")?;
+                let slot = stack.pop().ok_or("slot")?;
+                let at = actor_slot(b,host,slot,abi);
+                stack.push(with_actor(b,at,|b,target| {
+                    // The turn writes its reply here only when it ends, so the space is free now.
+                    b.ins().store(MemFlags::new(),value,host.output_ptr,0);
+                    let four = b.ins().iconst(types::I32,4);
+                    host_call(b,host,host.send,SEND,&[target,host.output,four])
+                }));
+            }
+            Stop => {
+                let host = frame.and_then(|f| f.host).ok_or("host")?;
+                let slot = stack.pop().ok_or("slot")?;
+                let at = actor_slot(b,host,slot,abi);
+                stack.push(with_actor(b,at,|b,target| host_call(b,host,host.stop,STOP,&[target])));
+            }
             Store | Load => {
                 let value = if matches!(op,Store) { Some(stack.pop().ok_or("store")?) } else { None };
                 let addr = stack.pop().ok_or("addr")?;
-                let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,addr,i64::from(max_offset));
+                let frame = frame.ok_or("memory")?;
+                let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,addr,i64::from(frame.max_offset));
                 guard(b,bad,3,abi);
                 // The branch alone can be mispredicted. Masking keeps even a speculative
-                // access inside the 260-byte region.
-                let addr = b.ins().band_imm(addr,255);
-                let base = match frame.ok_or("memory")?.memory {
+                // access inside the memory and its padding.
+                let addr = b.ins().band_imm(addr,frame.mask);
+                let base = match frame.memory {
                     Memory::Stack(slot) => b.ins().stack_addr(ptr,slot,0),
                     Memory::Base(base) => base,
                 };
@@ -233,18 +334,23 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
 
 /// `ORES_VM_GUEST_ABI_VERSION` this module targets, from atto-source.llvm `TenantVmGuestAbi.h`.
 pub const TENANT_GUEST_ABI: u32 = 4;
-/// 256 guest bytes plus padding for a masked access, rounded to the runtime's 16-byte alignment.
-const TENANT_STATE_BYTES: u32 = 272;
+/// Follows guest memory. A masked access may touch four of these; 16 keeps the runtime's alignment.
+const TENANT_PADDING_BYTES: u32 = 16;
 const TENANT_SCRATCH_BYTES: u32 = 64;
 const RESTARTABLE: u32 = 1;
 
-/// Compile v3 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
+/// Compile v3 and v4 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
 ///
 /// The object exports `ores_vm_guest_module`. Guest memory is the actor's own state region inside
 /// the tenant's cage, so it persists between turns and is private to that actor. Each turn takes
 /// a four-byte input, placed at offset 0 before the program runs, and replies with the four-byte
 /// result. A trap returns the negated status: -1 zero divisor, -2 signed overflow, -3 bounds,
-/// -4 input that is not four bytes, -5 no room to reply. Stores made before a trap remain.
+/// -4 input that is not four bytes, -5 no room to reply, -7 actor slot out of range. Stores made
+/// before a trap remain.
+///
+/// A v4 program may loop forever, so the host must be able to interrupt a turn, as `TenantVm`
+/// does. It names actors by slot. The references are in the actor's instance memory, outside the
+/// cage, where no guest load or store can reach them.
 ///
 /// Every program is validated here. The caller must still bind the object to the module digest,
 /// compiler version and target before loading it.
@@ -258,8 +364,15 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut turns = Vec::new();
     let mut fbctx = FunctionBuilderContext::new();
     for (i, bytes) in programs.iter().enumerate() {
-        if bytes.get(4) != Some(&3) { return Err("tenant programs must be v3".into()); }
-        let steps = plan(bytes)?;
+        let program = match bytes.get(4) {
+            Some(&3) => structured::Program { memory: 256, steps: plan(bytes)? },
+            Some(&4) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3 or v4".into()),
+        };
+        if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
+            return Err("spawn of an unknown kind".into());
+        }
+        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop));
         let mut ctx = module.make_context();
         // host, instance, cage, self, state, input, input_length, output, output_capacity
         for ty in [ptr, ptr, ptr, types::I64, types::I32, types::I32, types::I32, types::I32, types::I32] {
@@ -280,20 +393,38 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             guard(&mut b,short,5,Abi::Tenant);
             // These three offsets come from the host, not the guest.
             let mut at = |offset| { let wide = b.ins().uextend(ptr,offset); b.ins().iadd(cage,wide) };
-            let (memory, input, output) = (at(state), at(input), at(output));
+            let (memory, input, output_ptr) = (at(state), at(input), at(output));
             let word = b.ins().load(types::I32,MemFlags::new(),input,0);
             b.ins().store(MemFlags::new(),word,memory,0);
-            let frame = Frame { memory: Memory::Base(memory), slots: slots(&mut b) };
-            let result = body(&mut b, ptr, steps, Some(frame), 252, Abi::Tenant)?;
-            b.ins().store(MemFlags::new(),result,output,0);
+            let host = calls.then(|| {
+                let mut sig = |params: &[Type], result| {
+                    let mut s = module.make_signature();
+                    s.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+                    s.returns.push(AbiParam::new(result));
+                    b.import_signature(s)
+                };
+                Host {
+                    api: params[0], instance: params[1], output, output_ptr,
+                    spawn: sig(&[types::I32],types::I64),
+                    send: sig(&[types::I64,types::I32,types::I32],types::I32),
+                    stop: sig(&[types::I64],types::I32),
+                }
+            });
+            let frame = Frame {
+                memory: Memory::Base(memory), max_offset: program.memory - 4,
+                mask: i64::from(program.memory - 1), slots: slots(&mut b), host,
+            };
+            let result = body(&mut b, ptr, program.steps, Some(frame), Abi::Tenant)?;
+            b.ins().store(MemFlags::new(),result,output_ptr,0);
             let four = b.ins().iconst(types::I64,4);
             b.ins().return_(&[four]);
             b.seal_all_blocks();
             b.finalize();
         }
         module.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+        let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
         // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags
-        for (field, value) in [TENANT_STATE_BYTES, 0, TENANT_SCRATCH_BYTES, 0, 0, RESTARTABLE].into_iter().enumerate() {
+        for (field, value) in [program.memory + TENANT_PADDING_BYTES, 0, TENANT_SCRATCH_BYTES, instance, 0, RESTARTABLE].into_iter().enumerate() {
             let at = i * 32 + 8 + field * 4;
             kinds[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
