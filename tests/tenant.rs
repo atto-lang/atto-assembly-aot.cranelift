@@ -53,3 +53,28 @@ fn v4_masks_addresses_and_actor_slots() {
         && line.split([' ', '\t', ',']).any(|t| t == format!("#{mask}") || t == format!("${mask}"))).count();
     assert_eq!((count("0xfff"), count("0xf")), (3, 1), "{text}");
 }
+
+/// 4 KiB of memory, overlapping turns. Every atomic form, at an offset taken from the input.
+const V5: &[u8] = b"ATAB\x05\x0c\x00\x01\0\x01\x01\x01\0\
+\x43\x43\x51\
+\x43\x50\x43\x43\x52\x00\x02\x43\x43\x43\x53\x02\xff";
+
+#[test]
+fn v5_needs_a_tenant_vm() {
+    assert!(compile_tenant_module(&[V5, V4, PEEK]).is_ok());
+    assert!(atto_assembly_cranelift::compile(V5).is_err());
+    for end in 0..V5.len() { assert!(compile_tenant_module(&[&V5[..end]]).is_err()); }
+}
+
+#[test]
+fn v5_atomics_use_an_aligned_mask() {
+    let path = std::env::temp_dir().join(format!("atto-tenant5-{}.o", std::process::id()));
+    std::fs::write(&path, compile_tenant_module(&[V5]).unwrap()).unwrap();
+    let dump = Command::new("objdump").arg("-d").arg(&path).output();
+    std::fs::remove_file(&path).unwrap();
+    let text = String::from_utf8(dump.unwrap().stdout).unwrap();
+    // Store, load, add and compare-exchange. The masks may share one register, never zero.
+    let masks = text.lines().filter(|line| line.contains("and")
+        && line.split([' ', '\t', ',']).any(|t| t == "#0xffc" || t == "$0xffc")).count();
+    assert!((1..=4).contains(&masks), "{masks}\n{text}");
+}

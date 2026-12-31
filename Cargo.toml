@@ -9,4 +9,4 @@ cranelift-module = "0.116"
 cranelift-object = "0.116"
 cranelift-native = "0.116"
 atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "2cedcde0e9d383dfa52f9aecae7b6f78d4b4bf3f" }
-atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "7bdd9eb02f423d3a06438f82b1c08b5a5a5156c7" }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "06e5f18ff457942a168f9a53169a09c88162a3eb" }
