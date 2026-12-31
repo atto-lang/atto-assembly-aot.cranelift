@@ -4,7 +4,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Module, Linkage};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
-use atto_assembly_validator::structured::{self, Step, ACTOR_SLOTS};
+use atto_assembly_validator::structured::{self, Rmw, Step, ACTOR_SLOTS};
 fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     if bytes.get(4) == Some(&3) { return structured::plan(bytes); }
     atto_assembly_validator::validate(bytes)?;
@@ -44,7 +44,7 @@ fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     Ok(steps)
 }
 
-use cranelift_codegen::ir::{condcodes::IntCC as CC, AbiParam, MemFlags, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value};
+use cranelift_codegen::ir::{condcodes::IntCC as CC, AbiParam, AtomicRmwOp, MemFlags, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value};
 
 /// How a trap leaves the program: a positive status, or its negation for the tenant VM.
 #[derive(Clone, Copy)]
@@ -117,7 +117,7 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Cache artifacts by both module identity and limit.
 pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
-    if bytes.get(4) == Some(&4) { return Err("v4 runs only in a tenant VM".into()); }
+    if matches!(bytes.get(4), Some(4..=5)) { return Err("v4 and v5 run only in a tenant VM".into()); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     if cfg!(target_endian="big") && bytes[4] == 3 { return Err("little endian required".into()); }
@@ -139,7 +139,7 @@ pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
             let mem = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,260,2));
             let zero = b.ins().iconst(types::I32,0);
             for i in 0..65 { b.ins().stack_store(zero,mem,i*4); }
-            Some(Frame { memory: Memory::Stack(mem), max_offset: limit - 4, mask: 255, slots: slots(&mut b), host: None })
+            Some(Frame { memory: Memory::Stack(mem), max_offset: limit - 4, mask: 255, slots: slots(&mut b), input: None, host: None })
         } else { None };
         let result = body(&mut b, ptr, steps, frame, Abi::Entry)?;
         if checked {
@@ -173,6 +173,8 @@ struct Frame {
     /// Memory size minus one. Four bytes past the memory must also belong to the region.
     mask: i64,
     slots: StackSlot,
+    /// This turn's four bytes, for v5.
+    input: Option<Value>,
     host: Option<Host>,
 }
 
@@ -204,7 +206,7 @@ fn host_call(b: &mut FunctionBuilder<'_>, host: Host, sig: SigRef, field: i32, a
 
 /// Call the host about the actor in a slot. An empty slot gives 0 without calling.
 fn with_actor(b: &mut FunctionBuilder<'_>, at: Value, call: impl FnOnce(&mut FunctionBuilder<'_>, Value) -> Value) -> Value {
-    let target = b.ins().load(types::I64,MemFlags::trusted(),at,0);
+    let target = b.ins().atomic_load(types::I64,MemFlags::trusted(),at);
     let (some, done) = (b.create_block(), b.create_block());
     let result = b.append_block_param(done,types::I32);
     let zero = b.ins().iconst(types::I32,0);
@@ -220,6 +222,27 @@ fn with_actor(b: &mut FunctionBuilder<'_>, at: Value, call: impl FnOnce(&mut Fun
 
 fn slots(b: &mut FunctionBuilder<'_>) -> StackSlot {
     b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,1024,2))
+}
+
+/// Host address of a four-byte guest access. Only the offset comes from the guest.
+fn address(b: &mut FunctionBuilder<'_>, ptr: Type, frame: Option<Frame>, offset: Option<Value>, atomic: bool, abi: Abi) -> Result<Value, String> {
+    let (frame, offset) = (frame.ok_or("memory")?, offset.ok_or("addr")?);
+    let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,offset,i64::from(frame.max_offset));
+    guard(b,bad,3,abi);
+    if atomic {
+        let misaligned = b.ins().band_imm(offset,3);
+        guard(b,misaligned,6,abi);
+    }
+    // The branches alone can be mispredicted. Masking keeps even a speculative access inside the
+    // memory and its padding, and an atomic one aligned.
+    let mask = if atomic { frame.mask & !3 } else { frame.mask };
+    let offset = b.ins().band_imm(offset,mask);
+    let base = match frame.memory {
+        Memory::Stack(slot) => b.ins().stack_addr(ptr,slot,0),
+        Memory::Base(base) => base,
+    };
+    let offset = if ptr == types::I32 { offset } else { b.ins().uextend(ptr,offset) };
+    Ok(b.ins().iadd(base,offset))
 }
 
 fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<Frame>, abi: Abi) -> Result<Value, String> {
@@ -283,10 +306,14 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 let at = actor_slot(b,host,slot,abi);
                 let kind = b.ins().iconst(types::I32,i64::from(kind));
                 let actor = host_call(b,host,host.spawn,SPAWN,&[kind]);
-                // A refused spawn leaves the slot as it was.
-                let old = b.ins().load(types::I64,MemFlags::trusted(),at,0);
-                let kept = b.ins().select(actor,actor,old);
-                b.ins().store(MemFlags::trusted(),kept,at,0);
+                // A refused spawn leaves the slot as it was. Another turn may use the same slot at
+                // this moment, so nothing is written back and the write is atomic.
+                let (filled, next) = (b.create_block(), b.create_block());
+                b.ins().brif(actor,filled,&[],next,&[]);
+                b.switch_to_block(filled);
+                b.ins().atomic_store(MemFlags::trusted(),actor,at);
+                b.ins().jump(next,&[]);
+                b.switch_to_block(next);
                 let spawned = b.ins().icmp_imm(CC::NotEqual,actor,0);
                 stack.push(b.ins().uextend(types::I32,spawned));
             }
@@ -308,21 +335,37 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 let at = actor_slot(b,host,slot,abi);
                 stack.push(with_actor(b,at,|b,target| host_call(b,host,host.stop,STOP,&[target])));
             }
+            Input => stack.push(frame.and_then(|f| f.input).ok_or("input")?),
+            AtomicLoad => {
+                let p = address(b,ptr,frame,stack.pop(),true,abi)?;
+                stack.push(b.ins().atomic_load(types::I32,MemFlags::new(),p));
+            }
+            AtomicStore => {
+                let value = stack.pop().ok_or("store")?;
+                let p = address(b,ptr,frame,stack.pop(),true,abi)?;
+                b.ins().atomic_store(MemFlags::new(),value,p);
+            }
+            AtomicRmw(update) => {
+                let value = stack.pop().ok_or("update")?;
+                let p = address(b,ptr,frame,stack.pop(),true,abi)?;
+                let update = match update {
+                    Rmw::Add => AtomicRmwOp::Add,
+                    Rmw::And => AtomicRmwOp::And,
+                    Rmw::Or => AtomicRmwOp::Or,
+                    Rmw::Xor => AtomicRmwOp::Xor,
+                    Rmw::Swap => AtomicRmwOp::Xchg,
+                };
+                stack.push(b.ins().atomic_rmw(types::I32,MemFlags::new(),update,p,value));
+            }
+            AtomicCas => {
+                let new = stack.pop().ok_or("new value")?;
+                let expected = stack.pop().ok_or("expected value")?;
+                let p = address(b,ptr,frame,stack.pop(),true,abi)?;
+                stack.push(b.ins().atomic_cas(MemFlags::new(),p,expected,new));
+            }
             Store | Load => {
                 let value = if matches!(op,Store) { Some(stack.pop().ok_or("store")?) } else { None };
-                let addr = stack.pop().ok_or("addr")?;
-                let frame = frame.ok_or("memory")?;
-                let bad = b.ins().icmp_imm(CC::UnsignedGreaterThan,addr,i64::from(frame.max_offset));
-                guard(b,bad,3,abi);
-                // The branch alone can be mispredicted. Masking keeps even a speculative
-                // access inside the memory and its padding.
-                let addr = b.ins().band_imm(addr,frame.mask);
-                let base = match frame.memory {
-                    Memory::Stack(slot) => b.ins().stack_addr(ptr,slot,0),
-                    Memory::Base(base) => base,
-                };
-                let offset = if ptr == types::I32 { addr } else { b.ins().uextend(ptr,addr) };
-                let p = b.ins().iadd(base,offset);
+                let p = address(b,ptr,frame,stack.pop(),false,abi)?;
                 if let Some(v) = value { b.ins().store(MemFlags::new(),v,p,0); }
                 else { stack.push(b.ins().load(types::I32,MemFlags::new(),p,0)); }
             }
@@ -338,17 +381,22 @@ pub const TENANT_GUEST_ABI: u32 = 4;
 const TENANT_PADDING_BYTES: u32 = 16;
 const TENANT_SCRATCH_BYTES: u32 = 64;
 const RESTARTABLE: u32 = 1;
+/// Turns of one actor may overlap. A host that cannot do that refuses the module.
+const CONCURRENT: u32 = 2;
 
-/// Compile v3 and v4 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
+/// Compile v3, v4 and v5 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
 ///
 /// The object exports `ores_vm_guest_module`. Guest memory is the actor's own state region inside
 /// the tenant's cage, so it persists between turns and is private to that actor. Each turn takes
-/// a four-byte input, placed at offset 0 before the program runs, and replies with the four-byte
-/// result. A trap returns the negated status: -1 zero divisor, -2 signed overflow, -3 bounds,
-/// -4 input that is not four bytes, -5 no room to reply, -7 actor slot out of range. Stores made
-/// before a trap remain.
+/// a four-byte input and replies with the four-byte result. v3 and v4 find the input at offset 0 and
+/// v5 programs ask for it. A trap returns the negated status: -1 zero divisor, -2 signed overflow, -3 bounds,
+/// -4 input that is not four bytes, -5 no room to reply, -6 misaligned atomic, -7 actor slot out of
+/// range. Stores made before a trap remain.
 ///
-/// A v4 program may loop forever, so the host must be able to interrupt a turn, as `TenantVm`
+/// Turns of one v5 actor may overlap unless the module asks for serial turns. They share memory and
+/// actor slots. Each has its own input, locals and reply.
+///
+/// A v4 or v5 program may loop forever, so the host must be able to interrupt a turn, as `TenantVm`
 /// does. It names actors by slot. The references are in the actor's instance memory, outside the
 /// cage, where no guest load or store can reach them.
 ///
@@ -365,9 +413,9 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut fbctx = FunctionBuilderContext::new();
     for (i, bytes) in programs.iter().enumerate() {
         let program = match bytes.get(4) {
-            Some(&3) => structured::Program { memory: 256, steps: plan(bytes)? },
-            Some(&4) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3 or v4".into()),
+            Some(&3) => structured::Program { memory: 256, parallel: false, steps: plan(bytes)? },
+            Some(4..=5) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3, v4 or v5".into()),
         };
         if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
             return Err("spawn of an unknown kind".into());
@@ -395,7 +443,9 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             let mut at = |offset| { let wide = b.ins().uextend(ptr,offset); b.ins().iadd(cage,wide) };
             let (memory, input, output_ptr) = (at(state), at(input), at(output));
             let word = b.ins().load(types::I32,MemFlags::new(),input,0);
-            b.ins().store(MemFlags::new(),word,memory,0);
+            // v5 programs ask for their input. Memory is shared by turns that overlap.
+            let v5 = bytes[4] == 5;
+            if !v5 { b.ins().store(MemFlags::new(),word,memory,0); }
             let host = calls.then(|| {
                 let mut sig = |params: &[Type], result| {
                     let mut s = module.make_signature();
@@ -412,7 +462,8 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             });
             let frame = Frame {
                 memory: Memory::Base(memory), max_offset: program.memory - 4,
-                mask: i64::from(program.memory - 1), slots: slots(&mut b), host,
+                mask: i64::from(program.memory - 1), slots: slots(&mut b),
+                input: v5.then_some(word), host,
             };
             let result = body(&mut b, ptr, program.steps, Some(frame), Abi::Tenant)?;
             b.ins().store(MemFlags::new(),result,output_ptr,0);
@@ -422,9 +473,10 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             b.finalize();
         }
         module.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+        let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 };
         let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
         // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags
-        for (field, value) in [program.memory + TENANT_PADDING_BYTES, 0, TENANT_SCRATCH_BYTES, instance, 0, RESTARTABLE].into_iter().enumerate() {
+        for (field, value) in [program.memory + TENANT_PADDING_BYTES, 0, TENANT_SCRATCH_BYTES, instance, 0, flags].into_iter().enumerate() {
             let at = i * 32 + 8 + field * 4;
             kinds[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
