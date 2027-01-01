@@ -90,3 +90,40 @@ fn v6_needs_a_tenant_vm() {
     assert!(atto_assembly_cranelift::compile(V6).is_err());
     for end in 0..V6.len() { assert!(compile_tenant_module(&[&V6[..end]]).is_err()); }
 }
+
+/// 4 KiB of memory, of which 16 bytes are kept, and messages of eight bytes. Writes and reads eight bytes at
+/// offsets taken from the message, and sends the sum to the actor in slot 3.
+const V7: &[u8] = b"ATAB\x07\x0c\x01\x02\x10\0\x01\0\x01\x02\x02\x01\
+\x43\x73\x43\x75\
+\x43\x73\x74\x43\x61\x21\0\
+\x01\x03\0\0\0\x20\0\x41\x72\xff";
+
+#[test]
+fn v7_needs_a_tenant_vm() {
+    assert!(compile_tenant_module(&[V7, V6, V5, V4, PEEK]).is_ok());
+    assert!(atto_assembly_cranelift::compile(V7).is_err());
+    for end in 0..V7.len() { assert!(compile_tenant_module(&[&V7[..end]]).is_err()); }
+}
+
+#[test]
+fn v7_masks_accesses_of_eight_bytes() {
+    let path = std::env::temp_dir().join(format!("atto-tenant7-{}.o", std::process::id()));
+    std::fs::write(&path, compile_tenant_module(&[V7]).unwrap()).unwrap();
+    let dump = Command::new("objdump").arg("-d").arg(&path).output();
+    std::fs::remove_file(&path).unwrap();
+    let text = String::from_utf8(dump.unwrap().stdout).unwrap();
+    // A store and a load. Their offsets are the same, so they may share one.
+    let masks = text.lines().filter(|line| line.contains("and")
+        && line.split([' ', '\t', ',']).any(|t| t == "#0xfff" || t == "$0xfff")).count();
+    assert!((1..=2).contains(&masks), "{masks}\n{text}");
+}
+
+#[test]
+fn v7_imports_nothing() {
+    let path = std::env::temp_dir().join(format!("atto-tenant7-imports-{}.o", std::process::id()));
+    std::fs::write(&path, compile_tenant_module(&[V7]).unwrap()).unwrap();
+    let names = Command::new("nm").arg("-u").arg(&path).output();
+    std::fs::remove_file(&path).unwrap();
+    let names = names.unwrap();
+    assert!(names.status.success() && names.stdout.is_empty(), "{}", String::from_utf8_lossy(&names.stdout));
+}
