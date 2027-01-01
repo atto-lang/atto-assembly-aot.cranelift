@@ -118,7 +118,7 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Cache artifacts by both module identity and limit.
 pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
-    if matches!(bytes.get(4), Some(4..=5)) { return Err("v4 and v5 run only in a tenant VM".into()); }
+    if matches!(bytes.get(4), Some(4..=6)) { return Err("v4 to v6 run only in a tenant VM".into()); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     if cfg!(target_endian="big") && bytes[4] == 3 { return Err("little endian required".into()); }
@@ -174,14 +174,14 @@ struct Frame {
     /// Memory size minus one. Four bytes past the memory must also belong to the region.
     mask: i64,
     slots: StackSlot,
-    /// This turn's four bytes, for v5.
+    /// This turn's four bytes, for v5 and v6.
     input: Option<Value>,
     host: Option<Host>,
 }
 
 /// What a tenant turn needs for host calls. None of it is reachable by guest loads and stores.
 #[derive(Clone, Copy)]
-struct Host { api: Value, instance: Value, output: Value, output_ptr: Value, spawn: SigRef, send: SigRef, stop: SigRef }
+struct Host { api: Value, instance: Value, myself: Value, output: Value, output_ptr: Value, spawn: SigRef, send: SigRef, stop: SigRef }
 
 /// Byte offsets of the calls in `OresVmHostApi`.
 const SEND: i32 = 24;
@@ -336,6 +336,12 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 let at = actor_slot(b,host,slot,abi);
                 stack.push(with_actor(b,at,|b,target| host_call(b,host,host.stop,STOP,&[target])));
             }
+            Myself => {
+                let host = frame.and_then(|f| f.host).ok_or("host")?;
+                let slot = stack.pop().ok_or("slot")?;
+                let at = actor_slot(b,host,slot,abi);
+                b.ins().atomic_store(MemFlags::trusted(),host.myself,at);
+            }
             Input => stack.push(frame.and_then(|f| f.input).ok_or("input")?),
             AtomicLoad => {
                 let p = address(b,ptr,frame,stack.pop(),true,abi)?;
@@ -381,6 +387,9 @@ pub const TENANT_GUEST_ABI: u32 = 4;
 /// Follows guest memory. A masked access may touch four of these; 16 keeps the runtime's alignment.
 const TENANT_PADDING_BYTES: u32 = 16;
 const TENANT_SCRATCH_BYTES: u32 = 64;
+/// Largest stack frame a turn may have. It must stay well below the host's 1 MiB stack guard, so that no
+/// frame can reach past the guard.
+const TENANT_FRAME_BYTES: u32 = 64 << 10;
 const RESTARTABLE: u32 = 1;
 /// Turns of one actor may overlap. A host that cannot do that refuses the module.
 const CONCURRENT: u32 = 2;
@@ -410,25 +419,25 @@ fn artifact_key(programs: &[&[u8]], isa: &dyn cranelift_codegen::isa::TargetIsa)
     part(isa.triple().to_string().as_bytes());
     part(isa.flags().to_string().as_bytes());
     for flag in isa.isa_flags() { part(flag.to_string().as_bytes()); }
-    for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
+    for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, TENANT_FRAME_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
     part(&(programs.len() as u64).to_le_bytes());
     for program in programs { part(program); }
     hash.finalize().into()
 }
 
-/// Compile v3, v4 and v5 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
+/// Compile v3 to v6 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
 ///
 /// The object exports `ores_vm_guest_module`. Guest memory is the actor's own state region inside
 /// the tenant's cage, so it persists between turns and is private to that actor. Each turn takes
 /// a four-byte input and replies with the four-byte result. v3 and v4 find the input at offset 0 and
-/// v5 programs ask for it. A trap returns the negated status: -1 zero divisor, -2 signed overflow, -3 bounds,
+/// later programs ask for it. A trap returns the negated status: -1 zero divisor, -2 signed overflow, -3 bounds,
 /// -4 input that is not four bytes, -5 no room to reply, -6 misaligned atomic, -7 actor slot out of
 /// range. Stores made before a trap remain.
 ///
-/// Turns of one v5 actor may overlap unless the module asks for serial turns. They share memory and
+/// Turns of one v5 or v6 actor may overlap unless the module asks for serial turns. They share memory and
 /// actor slots. Each has its own input, locals and reply.
 ///
-/// A v4 or v5 program may loop forever, so the host must be able to interrupt a turn, as `TenantVm`
+/// A v4 or later program may loop forever, so the host must be able to interrupt a turn, as `TenantVm`
 /// does. It names actors by slot. The references are in the actor's instance memory, outside the
 /// cage, where no guest load or store can reach them.
 ///
@@ -448,13 +457,13 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
     for (i, bytes) in programs.iter().enumerate() {
         let program = match bytes.get(4) {
             Some(&3) => structured::Program { memory: 256, parallel: false, steps: plan(bytes)? },
-            Some(4..=5) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3, v4 or v5".into()),
+            Some(4..=6) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3 to v6".into()),
         };
         if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
             return Err("spawn of an unknown kind".into());
         }
-        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop));
+        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop | Step::Myself));
         let mut ctx = module.make_context();
         // host, instance, cage, self, state, input, input_length, output, output_capacity
         for ty in [ptr, ptr, ptr, types::I64, types::I32, types::I32, types::I32, types::I32, types::I32] {
@@ -477,9 +486,9 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             let mut at = |offset| { let wide = b.ins().uextend(ptr,offset); b.ins().iadd(cage,wide) };
             let (memory, input, output_ptr) = (at(state), at(input), at(output));
             let word = b.ins().load(types::I32,MemFlags::new(),input,0);
-            // v5 programs ask for their input. Memory is shared by turns that overlap.
-            let v5 = bytes[4] == 5;
-            if !v5 { b.ins().store(MemFlags::new(),word,memory,0); }
+            // From v5 on, programs ask for their input. Memory is shared by turns that overlap.
+            let asks = bytes[4] >= 5;
+            if !asks { b.ins().store(MemFlags::new(),word,memory,0); }
             let host = calls.then(|| {
                 let mut sig = |params: &[Type], result| {
                     let mut s = module.make_signature();
@@ -488,7 +497,7 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
                     b.import_signature(s)
                 };
                 Host {
-                    api: params[0], instance: params[1], output, output_ptr,
+                    api: params[0], instance: params[1], myself: params[3], output, output_ptr,
                     spawn: sig(&[types::I32],types::I64),
                     send: sig(&[types::I64,types::I32,types::I32],types::I32),
                     stop: sig(&[types::I64],types::I32),
@@ -497,7 +506,7 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             let frame = Frame {
                 memory: Memory::Base(memory), max_offset: program.memory - 4,
                 mask: i64::from(program.memory - 1), slots: slots(&mut b),
-                input: v5.then_some(word), host,
+                input: asks.then_some(word), host,
             };
             let result = body(&mut b, ptr, program.steps, Some(frame), Abi::Tenant)?;
             b.ins().store(MemFlags::new(),result,output_ptr,0);
@@ -507,6 +516,7 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             b.finalize();
         }
         module.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
+        if ctx.compiled_code().ok_or("no code")?.frame_size > TENANT_FRAME_BYTES { return Err("stack frame too large".into()); }
         let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 };
         let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
         // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags

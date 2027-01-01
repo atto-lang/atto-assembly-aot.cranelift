@@ -78,3 +78,15 @@ fn v5_atomics_use_an_aligned_mask() {
         && line.split([' ', '\t', ',']).any(|t| t == "#0xffc" || t == "$0xffc")).count();
     assert!((1..=4).contains(&masks), "{masks}\n{text}");
 }
+
+/// 1 + f(1), and an actor that keeps its own reference.
+const V6: &[u8] = b"ATAB\x06\x08\x00\x02\
+\x01\0\x01\x01\0\x20\0\xff\
+\0\0\x01\x01\x01\x03\0\0\0\x44\x01\x01\0\0\0\x01\x01\0\0\0\x22\0\x02\xff";
+
+#[test]
+fn v6_needs_a_tenant_vm() {
+    assert!(compile_tenant_module(&[V6, V5, V4, PEEK]).is_ok());
+    assert!(atto_assembly_cranelift::compile(V6).is_err());
+    for end in 0..V6.len() { assert!(compile_tenant_module(&[&V6[..end]]).is_err()); }
+}
