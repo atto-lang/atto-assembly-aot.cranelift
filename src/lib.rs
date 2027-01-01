@@ -340,7 +340,11 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 let host = frame.and_then(|f| f.host).ok_or("host")?;
                 let slot = stack.pop().ok_or("slot")?;
                 let at = actor_slot(b,host,slot,abi);
-                b.ins().atomic_store(MemFlags::trusted(),host.myself,at);
+                // The host marks references it hands out with the top bit, but not the one it passes to a
+                // turn. Without it a tenant's first actor is 0, which means an empty slot.
+                let mark = b.ins().iconst(types::I64,i64::MIN);
+                let myself = b.ins().bor(host.myself,mark);
+                b.ins().atomic_store(MemFlags::trusted(),myself,at);
             }
             Input => stack.push(frame.and_then(|f| f.input).ok_or("input")?),
             AtomicLoad => {
