@@ -45,12 +45,34 @@ fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     Ok(steps)
 }
 
-use cranelift_codegen::ir::{condcodes::IntCC as CC, Block, AbiParam, AtomicRmwOp, MemFlags, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value};
+use cranelift_codegen::ir::{condcodes::IntCC as CC, Block, AbiParam, AtomicRmwOp, InstructionData, MemFlags, Opcode, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value, ValueDef};
 
 /// How a trap leaves the program: a positive status, or its negation for the tenant VM. From v7 on it goes to
 /// a block that has the host end the turn and restart the actor.
 #[derive(Clone, Copy)]
 enum Abi { Entry, Tenant, Restart(Block) }
+
+/// The constant `n` in a register. On x86-64 Cranelift may put a plain constant behind the code of a function and read it
+/// from there. The check of a guest library refuses that, because code may hold only instructions. An inverted constant
+/// always goes to a register. Needed for constants of more than 32 bits, and for operations that take no constant.
+fn constant(b: &mut FunctionBuilder<'_>, ty: Type, n: i64) -> Value {
+    let inverse = if ty == types::I32 { i64::from(!(n as u32)) } else { !n };
+    let inverse = b.ins().iconst(ty,inverse);
+    b.ins().bnot(inverse)
+}
+
+/// The same value, but in a register if it is a constant.
+fn in_register(b: &mut FunctionBuilder<'_>, value: Value) -> Value {
+    let known = match b.func.dfg.value_def(value) {
+        ValueDef::Result(at,_) => match b.func.dfg.insts[at] {
+            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ty = b.func.dfg.value_type(value);
+    known.map_or(value,|n| constant(b,ty,n))
+}
 
 fn guard(b: &mut FunctionBuilder<'_>, bad: Value, status: i64, abi: Abi) {
     let fail = if let Abi::Restart(fail) = abi { fail } else { b.create_block() };
@@ -68,6 +90,7 @@ fn guard(b: &mut FunctionBuilder<'_>, bad: Value, status: i64, abi: Abi) {
 }
 
 fn binary(b: &mut FunctionBuilder<'_>, n: u8, x: Value, y: Value, abi: Abi) -> Result<Value,String> {
+    let y = if (8..=11).contains(&n) { in_register(b,y) } else { y };
     if (8..=11).contains(&n) {
         let zero = b.ins().icmp_imm(CC::Equal,y,0);
         guard(b,zero,1,abi);
@@ -89,6 +112,7 @@ fn binary(b: &mut FunctionBuilder<'_>, n: u8, x: Value, y: Value, abi: Abi) -> R
         8 => b.ins().sdiv(x,y),
         9 => b.ins().udiv(x,y),
         10 => {
+            let x = in_register(b,x);
             let a = b.ins().sextend(types::I64,x);
             let d = b.ins().sextend(types::I64,y);
             let r = b.ins().srem(a,d);
@@ -119,23 +143,28 @@ fn binary64(b: &mut FunctionBuilder<'_>, op: Op64, x: Value, y: Value, abi: Abi)
             let (result, overflow) = match op {
                 Op64::Add => b.ins().sadd_overflow(x,y),
                 Op64::Sub => b.ins().ssub_overflow(x,y),
-                _ => b.ins().smul_overflow(x,y),
+                _ => {
+                    let (x, y) = (in_register(b,x), in_register(b,y));
+                    b.ins().smul_overflow(x,y)
+                }
             };
             guard(b,overflow,2,abi);
             result
         }
         Op64::Div | Op64::Rem => {
+            let y = in_register(b,y);
             let zero = b.ins().icmp_imm(CC::Equal,y,0);
             guard(b,zero,1,abi);
             let minus = b.ins().icmp_imm(CC::Equal,y,-1);
             if op == Op64::Div {
-                let min = b.ins().icmp_imm(CC::Equal,x,i64::MIN);
+                let min = constant(b,types::I64,i64::MIN);
+                let min = b.ins().icmp(CC::Equal,x,min);
                 let overflow = b.ins().band(min,minus);
                 guard(b,overflow,2,abi);
                 return b.ins().sdiv(x,y);
             }
             // The remainder by -1 is that by 1, and has no case that the machine cannot do.
-            let one = b.ins().iconst(types::I64,1);
+            let one = constant(b,types::I64,1);
             let y = b.ins().select(minus,one,y);
             b.ins().srem(x,y)
         }
@@ -400,7 +429,7 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 let at = actor_slot(b,host,slot,abi);
                 // The host marks references it hands out with the top bit, but not the one it passes to a
                 // turn. Without it a tenant's first actor is 0, which means an empty slot.
-                let mark = b.ins().iconst(types::I64,i64::MIN);
+                let mark = constant(b,types::I64,i64::MIN);
                 let myself = b.ins().bor(host.myself,mark);
                 b.ins().atomic_store(MemFlags::trusted(),myself,at);
             }
@@ -438,7 +467,10 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 if let Some(v) = value { b.ins().store(MemFlags::new(),v,p,0); }
                 else { stack.push(b.ins().load(types::I32,MemFlags::new(),p,0)); }
             }
-            Const64(n) => stack.push(b.ins().iconst(types::I64,n)),
+            Const64(n) => stack.push(match i32::try_from(n) {
+                Ok(_) => b.ins().iconst(types::I64,n),
+                Err(_) => constant(b,types::I64,n),
+            }),
             Binary64(op) => {
                 let y = stack.pop().ok_or("rhs")?;
                 let x = stack.pop().ok_or("lhs")?;
@@ -459,7 +491,7 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: Vec<Step>, frame: Option<
                 b.ins().store(MemFlags::new(),v,p,0);
             }
             Extend => {
-                let v = stack.pop().ok_or("extend")?;
+                let v = in_register(b,stack.pop().ok_or("extend")?);
                 stack.push(b.ins().sextend(types::I64,v));
             }
             Narrow => {

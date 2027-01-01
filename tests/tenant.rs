@@ -127,3 +127,50 @@ fn v7_imports_nothing() {
     let names = names.unwrap();
     assert!(names.status.success() && names.stdout.is_empty(), "{}", String::from_utf8_lossy(&names.stdout));
 }
+
+/// Every operation with a constant on either side, and alone.
+fn constants_everywhere() -> Vec<u8> {
+    let c32 = |n: i32| [&[0x01][..], &n.to_le_bytes()].concat();
+    let c64 = |n: i64| [&[0x60][..], &n.to_le_bytes()].concat();
+    // Local 0 is an i32 and local 1 an i64. This actor's reference is in slot 0.
+    let mut code = [&[0x43, 0x21, 1, 0x43, 0x73, 0x21, 0][..], &c32(0), &[0x44]].concat();
+    for n in [0, 1, -1, 3, 24, i32::MIN, i32::MAX] {
+        for op in 2..=26 {
+            code.extend([&[0x20, 0][..], &c32(n), &[op, 0x21, 0]].concat());
+            code.extend([&c32(n)[..], &[0x20, 0, op, 0x21, 0]].concat());
+        }
+        for op in 0..5 { code.extend([&c32(8)[..], &c32(n), &[0x52, op, 0x21, 0]].concat()); }
+        code.extend([&c32(8)[..], &c32(n), &c32(n), &[0x53, 0x21, 0]].concat());
+        for store in [0x31, 0x51] { code.extend([&c32(8)[..], &c32(n), &[store]].concat()); }
+        for one in [0x30, 0x50, 0x42] { code.extend([&c32(n)[..], &[one, 0x21, 0]].concat()); }
+        code.extend([&c32(n)[..], &[0x40, 0, 0x21, 0]].concat());
+        code.extend([&c32(n)[..], &[0x72, 0x21, 1]].concat());
+        code.extend([&c32(n)[..], &[0x23, 0x24, 0x25, 0x27], &c32(n), &[0x28, 0x25]].concat());
+    }
+    for n in [0, 1, -1, 3, 1 << 31, 1 << 40, i64::MIN, i64::MAX] {
+        for op in 0x61..=0x71 {
+            let set = [0x21, u8::from(op < 0x6c)];
+            code.extend([&[0x20, 1][..], &c64(n), &[op], &set].concat());
+            code.extend([&c64(n)[..], &[0x20, 1, op], &set].concat());
+        }
+        code.extend([&c32(8)[..], &c64(n), &[0x75], &c64(n), &[0x73, 0x21, 0]].concat());
+        code.extend([&c32(0)[..], &c64(n), &[0x41, 0x21, 0]].concat());
+    }
+    [&b"ATAB\x07\x08\x01\x02\x08\0\x01\0\x02\x01\x02\x02\x01"[..], &code, &c64(i64::MIN), b"\xff"].concat()
+}
+
+/// A guest library may hold only instructions that its check can read, so no constants between them. x86-64 code
+/// would read such a constant relative to the instruction pointer.
+#[test]
+fn code_holds_no_constants() {
+    let path = std::env::temp_dir().join(format!("atto-tenant-constants-{}.o", std::process::id()));
+    std::fs::write(&path, compile_tenant_module(&[&constants_everywhere(), V7, V6, V5, V4, PEEK]).unwrap()).unwrap();
+    let dump = Command::new("objdump").arg("-d").arg(&path).output();
+    std::fs::remove_file(&path).unwrap();
+    let text = String::from_utf8(dump.unwrap().stdout).unwrap();
+    assert!(text.lines().count() > 1000, "{text}");
+    let wrong: Vec<&str> = text.lines()
+        .filter(|line| ["(%rip)", "(bad)", ".byte", ".word", ".inst", "unknown"].iter().any(|what| line.contains(what)))
+        .collect();
+    assert!(wrong.is_empty(), "{} lines, such as {:#?}", wrong.len(), &wrong[..wrong.len().min(20)]);
+}
