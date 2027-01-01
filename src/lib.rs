@@ -45,21 +45,24 @@ fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     Ok(steps)
 }
 
-use cranelift_codegen::ir::{condcodes::IntCC as CC, AbiParam, AtomicRmwOp, MemFlags, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value};
+use cranelift_codegen::ir::{condcodes::IntCC as CC, Block, AbiParam, AtomicRmwOp, MemFlags, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value};
 
-/// How a trap leaves the program: a positive status, or its negation for the tenant VM.
+/// How a trap leaves the program: a positive status, or its negation for the tenant VM. From v7 on it goes to
+/// a block that has the host end the turn and restart the actor.
 #[derive(Clone, Copy)]
-enum Abi { Entry, Tenant }
+enum Abi { Entry, Tenant, Restart(Block) }
 
 fn guard(b: &mut FunctionBuilder<'_>, bad: Value, status: i64, abi: Abi) {
-    let fail = b.create_block();
+    let fail = if let Abi::Restart(fail) = abi { fail } else { b.create_block() };
     let ok = b.create_block();
     b.ins().brif(bad, fail, &[], ok, &[]);
-    b.switch_to_block(fail);
-    let code = match abi {
-        Abi::Entry => b.ins().iconst(types::I32, status),
-        Abi::Tenant => b.ins().iconst(types::I64, -status),
+    let (ty, code) = match abi {
+        Abi::Entry => (types::I32, status),
+        Abi::Tenant => (types::I64, -status),
+        Abi::Restart(_) => return b.switch_to_block(ok),
     };
+    b.switch_to_block(fail);
+    let code = b.ins().iconst(ty, code);
     b.ins().return_(&[code]);
     b.switch_to_block(ok);
 }
@@ -231,13 +234,12 @@ struct Frame {
 
 /// What a tenant turn needs for host calls. None of it is reachable by guest loads and stores.
 #[derive(Clone, Copy)]
-struct Host { api: Value, instance: Value, myself: Value, output: Value, output_ptr: Value, spawn: SigRef, send: SigRef, stop: SigRef, commit: SigRef }
+struct Host { api: Value, instance: Value, myself: Value, output: Value, output_ptr: Value, spawn: SigRef, send: SigRef, stop: SigRef, commit: SigRef, trap: SigRef }
 
 /// Byte offsets of the calls in `OresVmHostApi`.
 const SEND: i32 = 24;
 const SPAWN: i32 = 32;
 const STOP: i32 = 40;
-#[cfg(feature = "commit-test")]
 const TRAP: i32 = 48;
 const COMMIT: i32 = 56;
 
@@ -613,18 +615,12 @@ fn artifact_key(programs: &[&[u8]], isa: &dyn cranelift_codegen::isa::TargetIsa)
 }
 
 #[cfg(not(feature = "commit-test"))]
-fn commit_fault(_: &mut FunctionBuilder<'_>, _: Host, _: Value) {}
+fn commit_fault(_: &mut FunctionBuilder<'_>, _: Value, _: Abi) {}
 #[cfg(feature = "commit-test")]
-fn commit_fault(b: &mut FunctionBuilder<'_>, host: Host, word: Value) {
+fn commit_fault(b: &mut FunctionBuilder<'_>, word: Value, abi: Abi) {
     let Some((message, _)) = FAULT.get() else { return };
-    let (fault, next) = (b.create_block(), b.create_block());
     let hit = b.ins().icmp_imm(CC::Equal,word,message);
-    b.ins().brif(hit,fault,&[],next,&[]);
-    b.switch_to_block(fault);
-    let sig = b.import_signature(cranelift_codegen::ir::Signature::new(b.func.signature.call_conv));
-    host_call(b,host,sig,TRAP,&[]);
-    b.ins().jump(next,&[]); // not reached
-    b.switch_to_block(next);
+    guard(b,hit,8,abi);
 }
 
 /// Compile v3 to v7 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
@@ -635,8 +631,8 @@ fn commit_fault(b: &mut FunctionBuilder<'_>, host: Host, word: Value) {
 /// later programs ask for it. A trap returns the negated status: -1 zero divisor, -2 signed overflow, -3 bounds,
 /// -4 input of another length than the message type, -5 no room to reply, -6 misaligned atomic, -7 actor slot out of
 /// range, -8 a failure the program asked for or a wrong shift count. Up to v6, stores made before a trap remain.
-/// A v7 turn that traps leaves nothing of what it did. What the others keep is described in atto-assembly
-/// `spec/v7-actors.md`.
+/// A v7 turn that traps leaves nothing of what it did, and the host restarts the actor, so there only -4 and -5
+/// come back. What the other turns keep is described in atto-assembly `spec/v7-actors.md`.
 ///
 /// Turns of one v5 to v7 actor may overlap unless the module asks for serial turns. They share memory and
 /// actor slots. Each has its own input, locals and reply.
@@ -711,7 +707,7 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
                     spawn: sig(&[types::I32],&[types::I64]),
                     send: sig(&[types::I64,types::I32,types::I32],&[types::I32]),
                     stop: sig(&[types::I64],&[types::I32]),
-                    commit: sig(&[types::I32,types::I32],&[]),
+                    commit: sig(&[types::I32,types::I32],&[]), trap: sig(&[],&[]),
                 }
             });
             let frame = Frame {
@@ -736,10 +732,12 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
                 }
                 version
             });
-            let result = body(&mut b, ptr, program.steps, Some(frame), Abi::Tenant)?;
+            let failed = b.create_block();
+            let abi = if program.commits { Abi::Restart(failed) } else { Abi::Tenant };
+            let result = body(&mut b, ptr, program.steps, Some(frame), abi)?;
             if let (true, Some(host)) = (program.commits, host) {
                 let next = match version {
-                    Some(version) => store.write(&mut b,version,|b| commit_fault(b,host,word)),
+                    Some(version) => store.write(&mut b,version,|b| commit_fault(b,word,abi)),
                     None => b.ins().iconst(types::I32,1),
                 };
                 let at = b.ins().iconst(types::I32,0);
@@ -748,6 +746,11 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             b.ins().store(MemFlags::new(),result,output_ptr,0);
             let length = b.ins().iconst(types::I64,i64::from(program.reply.bytes()));
             b.ins().return_(&[length]);
+            b.switch_to_block(failed);
+            if let (true, Some(host)) = (program.commits, host) { host_call(&mut b,host,host.trap,TRAP,&[]); }
+            // The host does not come back. If it did, this would still be an error, and nothing was committed.
+            let code = b.ins().iconst(types::I64,-8);
+            b.ins().return_(&[code]);
             b.seal_all_blocks();
             b.finalize();
         }
