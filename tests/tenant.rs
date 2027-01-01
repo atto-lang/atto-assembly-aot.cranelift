@@ -21,7 +21,7 @@ fn tenant_code_masks_every_guest_access() {
     std::fs::remove_file(&path).unwrap();
     let text = String::from_utf8(dump.unwrap().stdout).unwrap();
     let masks = text.lines().filter(|line| {
-        line.contains("movzbl") || line.contains("#0xff") || line.contains("$0xff,")
+        line.contains("movzbl") || line.split([' ', '\t', ',']).any(|t| t == "#0xff" || t == "$0xff")
     }).count();
     assert_eq!(masks, 2, "{text}");
 }
