@@ -482,8 +482,10 @@ impl TurnMemory {
         self.bulk.copy(b,self.range(zero),from,self.tail);
     }
 
-    /// One of the two places of the kept tail, 0 or 1.
+    /// One of the two places of the kept tail, 0 or 1. The number comes from a word that also holds a length from the guest. The mask
+    /// keeps the place one of the two when the check of that length is mispredicted.
     fn place(&self, b: &mut FunctionBuilder<'_>, which: Value) -> Range {
+        let which = b.ins().band_imm_s(which,1);
         let offset = b.ins().imul_imm_s(which,self.most + 8);
         let base = b.ins().iadd(self.places,offset);
         let zero = b.ins().iconst(types::I64,0);

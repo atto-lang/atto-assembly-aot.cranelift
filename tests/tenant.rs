@@ -222,3 +222,23 @@ fn v9_masks_every_access_of_a_loop() {
     // Two in each of four loops, and one that is no mask. Two in each of two loops. One in one loop.
     assert!(count[0] >= 8 && count[1] >= 4 && count[2] >= 1, "{count:?}\n{text}");
 }
+
+/// The word about the kept tail holds a length from the guest, so the place that it names is masked wherever it is used.
+#[test]
+fn v9_masks_the_place_of_the_kept_tail() {
+    let path = std::env::temp_dir().join(format!("atto-tenant9-place-{}.o", std::process::id()));
+    std::fs::write(&path, compile_tenant_module(&[&v9()]).unwrap()).unwrap();
+    let dump = Command::new("objdump").arg("-d").arg(&path).output();
+    std::fs::remove_file(&path).unwrap();
+    let text = String::from_utf8(dump.unwrap().stdout).unwrap();
+    // `and x1, x2, #0x1` or `andq $0x1, %rax`. A mask of 32 bits belongs to the version of the state.
+    let masks = text.lines().filter(|line| {
+        let words: Vec<&str> = line.split([' ', '\t', ',']).filter(|word| !word.is_empty()).collect();
+        words.iter().position(|word| matches!(*word, "and" | "andq")).is_some_and(|at| {
+            let rest = &words[at + 1..];
+            rest.iter().any(|word| matches!(*word, "#0x1" | "$0x1")) && rest.iter().any(|word| word.starts_with(['x', '%']))
+        })
+    }).count();
+    // 56 and 57, in the start step and in the turn.
+    assert_eq!(masks, 4, "{text}");
+}
