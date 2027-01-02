@@ -231,12 +231,12 @@ fn v9_masks_the_place_of_the_kept_tail() {
     let dump = Command::new("objdump").arg("-d").arg(&path).output();
     std::fs::remove_file(&path).unwrap();
     let text = String::from_utf8(dump.unwrap().stdout).unwrap();
-    // `and x1, x2, #0x1` or `andq $0x1, %rax`. A mask of 32 bits belongs to the version of the state.
+    // `and x1, x2, #0x1` or `and $0x1, %rax`. One of 32 bits, as in `%eax` or `%r9d`, belongs to the version of the state.
     let masks = text.lines().filter(|line| {
         let words: Vec<&str> = line.split([' ', '\t', ',']).filter(|word| !word.is_empty()).collect();
         words.iter().position(|word| matches!(*word, "and" | "andq")).is_some_and(|at| {
             let rest = &words[at + 1..];
-            rest.iter().any(|word| matches!(*word, "#0x1" | "$0x1")) && rest.iter().any(|word| word.starts_with(['x', '%']))
+            rest.iter().any(|word| matches!(*word, "#0x1" | "$0x1")) && rest.iter().any(|word| word.starts_with('x') || word.starts_with("%r") && !word.ends_with('d'))
         })
     }).count();
     // 56 and 57, in the start step and in the turn.
