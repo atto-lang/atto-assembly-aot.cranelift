@@ -163,14 +163,62 @@ fn constants_everywhere() -> Vec<u8> {
 /// would read such a constant relative to the instruction pointer.
 #[test]
 fn code_holds_no_constants() {
-    let path = std::env::temp_dir().join(format!("atto-tenant-constants-{}.o", std::process::id()));
-    std::fs::write(&path, compile_tenant_module(&[&constants_everywhere(), V7, V6, V5, V4, PEEK]).unwrap()).unwrap();
+    for (number, programs) in [&[&constants_everywhere()[..], V7, V6, V5, V4, PEEK][..], &[&v9()]].into_iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("atto-tenant-constants-{}-{number}.o", std::process::id()));
+        std::fs::write(&path, compile_tenant_module(programs).unwrap()).unwrap();
+        let dump = Command::new("objdump").arg("-d").arg(&path).output();
+        std::fs::remove_file(&path).unwrap();
+        let text = String::from_utf8(dump.unwrap().stdout).unwrap();
+        assert!(text.lines().count() > 500, "{text}");
+        let wrong: Vec<&str> = text.lines()
+            .filter(|line| ["(%rip)", "(bad)", ".byte", ".word", ".inst", "unknown"].iter().any(|what| line.contains(what)))
+            .collect();
+        assert!(wrong.is_empty(), "{} lines, such as {:#?}", wrong.len(), &wrong[..wrong.len().min(20)]);
+    }
+}
+
+/// Uses every instruction of v9, in a start step and in a turn. Memory of 4 KiB, 4,096 bytes of kept words, and every tail.
+/// Accesses are at offsets taken from the message.
+fn v9() -> Vec<u8> {
+    let long = |n: i64| [&[0x60][..], &n.to_le_bytes()].concat();
+    const INPUT: &[u8] = &[0x43, 0];
+    const SLOT: &[u8] = &[1, 3, 0, 0, 0];
+    let body = [
+        &long(100)[..], &[0x48], INPUT, &[0x77], INPUT, &[0x76, 0x4a, 0x49, 0x4a], // take, store a byte, load one, release twice
+        INPUT, INPUT, &[0x75], INPUT, INPUT, &[0x73, 0x31], INPUT, &[0x74, 0x4a], INPUT, &[0x30, 0x23, 0x24, 0x25],
+        INPUT, INPUT, INPUT, &[0x78], INPUT, INPUT, INPUT, &[0x79, 0x4a, 0x4b, 0x4a],
+        SLOT, INPUT, INPUT, INPUT, &[0x4c, 1, 2, 0x23, 0x24, 0x25],
+        SLOT, INPUT, INPUT, INPUT, &[0x4d, 0, 6, 1, 2, 0x23, 0x24, 0x25],
+        &[0x54, 7, 0, 0x55, 0, 0, 0x56, 0x57],
+    ].concat();
+    let turn = [&body[..], INPUT, INPUT, &[0x4e]].concat();
+    [&b"ATAB\x09\x0c\x01\0\x10\x0c\x03\x01\x02\x02\x01\x02\x06\x02"[..], &[0, 0, 0, 1], &body, &[255], &[0, 0, 0, 1], &turn, &[255]].concat()
+}
+
+#[test]
+fn v9_needs_a_tenant_vm() {
+    let v9 = v9();
+    assert!(compile_tenant_module(&[&v9, V7, PEEK]).is_ok());
+    assert!(atto_assembly_cranelift::compile(&v9).is_err());
+    for end in 0..v9.len() { assert!(compile_tenant_module(&[&v9[..end]]).is_err()); }
+}
+
+/// The functions that work on ranges have a mask for every access, and the module has no other function than these and the turn.
+#[test]
+fn v9_masks_every_access_of_a_loop() {
+    let path = std::env::temp_dir().join(format!("atto-tenant9-{}.o", std::process::id()));
+    std::fs::write(&path, compile_tenant_module(&[&v9()]).unwrap()).unwrap();
     let dump = Command::new("objdump").arg("-d").arg(&path).output();
+    let names = Command::new("nm").arg("-u").arg(&path).output();
     std::fs::remove_file(&path).unwrap();
-    let text = String::from_utf8(dump.unwrap().stdout).unwrap();
-    assert!(text.lines().count() > 1000, "{text}");
-    let wrong: Vec<&str> = text.lines()
-        .filter(|line| ["(%rip)", "(bad)", ".byte", ".word", ".inst", "unknown"].iter().any(|what| line.contains(what)))
-        .collect();
-    assert!(wrong.is_empty(), "{} lines, such as {:#?}", wrong.len(), &wrong[..wrong.len().min(20)]);
+    let (text, names) = (String::from_utf8(dump.unwrap().stdout).unwrap(), names.unwrap());
+    assert!(names.status.success() && names.stdout.is_empty(), "{}", String::from_utf8_lossy(&names.stdout));
+    let (mut count, mut name) = ([0; 3], None);
+    for line in text.lines() {
+        if line.ends_with(">:") { name = ["atto_copy", "atto_compare", "atto_clear"].iter().position(|n| line.contains(n)); }
+        let is_mask = line.split_whitespace().any(|word| matches!(word, "and" | "andq"));
+        if let (Some(name), true) = (name, is_mask) { count[name] += 1; }
+    }
+    // Two in each of four loops, and one that is no mask. Two in each of two loops. One in one loop.
+    assert!(count[0] >= 8 && count[1] >= 4 && count[2] >= 1, "{count:?}\n{text}");
 }
