@@ -3,11 +3,11 @@ name = "atto-assembly-cranelift"
 version = "0.0.1"
 edition = "2021"
 [dependencies]
-cranelift-codegen = "0.116"
-cranelift-frontend = "0.116"
-cranelift-module = "0.116"
-cranelift-object = "0.116"
-cranelift-native = "0.116"
+cranelift-codegen = "0.137.4"
+cranelift-frontend = "0.137.4"
+cranelift-module = "0.137.4"
+cranelift-object = "0.137.4"
+cranelift-native = "0.137.4"
 sha2 = "0.10"
 atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "2cedcde0e9d383dfa52f9aecae7b6f78d4b4bf3f" }
 atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "6d1f20dd7d6ef948b8faaff30284180870c2c78c" }
