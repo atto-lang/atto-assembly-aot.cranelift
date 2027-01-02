@@ -5,7 +5,7 @@ use cranelift_module::{DataDescription, FuncId, Module, Linkage};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use sha2::{Digest, Sha256};
 
-use atto_assembly_validator::structured::{self, Op64, Program, Rmw, Shape, Step, Type as Width, Words, ACTOR_SLOTS, WORDS};
+use atto_assembly_validator::structured::{self, Op64, Program, Rmw, Shape, Step, Tails, Type as Width, Words, ACTOR_SLOTS, TAIL_BIT, WORDS};
 fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     if bytes.get(4) == Some(&3) { return structured::plan(bytes); }
     atto_assembly_validator::validate(bytes)?;
@@ -45,7 +45,7 @@ fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     Ok(steps)
 }
 
-use cranelift_codegen::ir::{condcodes::IntCC as CC, Block, AbiParam, AtomicRmwOp, InstructionData, MemFlagsData, Opcode, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value, ValueDef};
+use cranelift_codegen::ir::{condcodes::IntCC as CC, Block, AbiParam, AtomicRmwOp, FuncRef, InstructionData, MemFlagsData, Opcode, StackSlot, StackSlotData, StackSlotKind, SigRef, Type, Value, ValueDef};
 
 /// How a trap leaves the program: a positive status, or its negation for the tenant VM. From v7 on it goes to
 /// a block that has the host end the turn and restart the actor.
@@ -199,7 +199,7 @@ pub fn compile(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Cache artifacts by both module identity and limit.
 pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
-    if matches!(bytes.get(4), Some(4..=8)) { return Err("v4 to v8 run only in a tenant VM".into()); }
+    if matches!(bytes.get(4), Some(4..=9)) { return Err("v4 to v9 run only in a tenant VM".into()); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     if cfg!(target_endian="big") && bytes[4] == 3 { return Err("little endian required".into()); }
@@ -222,7 +222,7 @@ pub fn compile_with_limit(bytes: &[u8], limit: u32) -> Result<Vec<u8>, String> {
             let mem = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,260,2));
             let zero = b.ins().iconst(types::I32,0);
             for i in 0..65 { b.ins().stack_store(ptr,zero,mem,i*4); }
-            Some(Frame { memory: Memory::Stack(mem), size: limit, mask: 255, slots: slots(&mut b,256), input: None, words: None, host: None })
+            Some(Frame { memory: Memory::Stack(mem), size: limit, mask: 255, slots: slots(&mut b,256), input: None, words: None, host: None, turn: None })
         } else { None };
         let result = one(body(&mut b, ptr, &steps, frame, Abi::Entry)?)?;
         if checked {
@@ -263,6 +263,238 @@ struct Frame {
     /// time. No guest access can reach any of them.
     words: Option<(Value, Option<Value>)>,
     host: Option<Host>,
+    /// From v9 on the memory belongs to this turn.
+    turn: Option<TurnMemory>,
+}
+
+/// What a v9 turn needs for its memory and for tails. Guest code can reach nothing of it but the memory itself.
+#[derive(Clone, Copy)]
+struct TurnMemory {
+    /// The memory, and its size minus one.
+    base: Value, mask: i64,
+    /// Numbers that change while the turn runs, at the offsets below.
+    state: StackSlot,
+    /// Bytes of the tail of this turn's message, or of the start arguments.
+    tail: Value,
+    /// Most bytes of a reply, and how many of them are words.
+    capacity: Value, reply: i64,
+    /// Where the instance has the kept words, and then the word about the kept tail.
+    kept: i32, about: i32,
+    /// The two places of the kept tail, and the most bytes that each has.
+    places: Value, most: i64,
+    bulk: Bulk,
+}
+/// How much of the memory is in use.
+const USED: i32 = 0;
+/// Offset and length of the tail of the reply.
+const REPLY: i32 = 8;
+/// The word about the kept tail as the last commit left it.
+const COMMITTED: i32 = 24;
+
+/// Functions of the module that work on ranges. They mask every single access, so that a mispredicted end of a loop cannot leave
+/// the range either.
+#[derive(Clone, Copy)]
+struct Bulk { copy: FuncRef, compare: FuncRef, clear: FuncRef }
+
+/// A range that may be copied: its base, the offset in it, and its size minus one, a power of two minus one. Eight bytes more
+/// than that have to belong to it.
+#[derive(Clone, Copy)]
+struct Range { base: Value, at: Value, mask: i64 }
+
+impl Bulk {
+    /// Makes `length` bytes at `to` the same as those at `from` are now.
+    fn copy(self, b: &mut FunctionBuilder<'_>, to: Range, from: Range, length: Value) {
+        let (to_mask, from_mask) = (constant(b,types::I64,to.mask), constant(b,types::I64,from.mask));
+        b.ins().call(self.copy,&[to.base,to.at,to_mask,from.base,from.at,from_mask,length]);
+    }
+
+    fn define(module: &mut ObjectModule, fbctx: &mut FunctionBuilderContext) -> Result<[FuncId; 3], String> {
+        Ok([
+            Self::function(module,fbctx,"atto_copy",7,|b,p| Self::copy_body(b,p))?,
+            Self::function(module,fbctx,"atto_compare",5,|b,p| Self::compare_body(b,p))?,
+            Self::function(module,fbctx,"atto_clear",4,|b,p| Self::clear_body(b,p))?,
+        ])
+    }
+
+    /// All take and give i64. Those without a result give 0.
+    fn function(module: &mut ObjectModule, fbctx: &mut FunctionBuilderContext, name: &str, params: usize, body: impl FnOnce(&mut FunctionBuilder<'_>, &[Value])) -> Result<FuncId, String> {
+        let mut ctx = module.make_context();
+        ctx.func.signature.params.extend((0..params).map(|_| AbiParam::new(types::I64)));
+        ctx.func.signature.returns.push(AbiParam::new(types::I64));
+        let id = module.declare_function(name, Linkage::Local, &ctx.func.signature).map_err(|e| e.to_string())?;
+        let mut b = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let params = b.block_params(entry).to_vec();
+        body(&mut b,&params);
+        b.seal_all_blocks();
+        b.finalize(module.target_config());
+        define(module, &mut ctx, id)?;
+        Ok(id)
+    }
+
+    fn at(b: &mut FunctionBuilder<'_>, base: Value, from: Value, n: Value, mask: Value) -> Value {
+        let offset = b.ins().iadd(from,n);
+        let offset = b.ins().band(offset,mask);
+        b.ins().iadd(base,offset)
+    }
+
+    /// Runs `each` for n from `n` up, as long as `n + step` is at most `length`, and gives the first n that it did not run for.
+    fn up(b: &mut FunctionBuilder<'_>, n: Value, length: Value, step: i64, each: impl FnOnce(&mut FunctionBuilder<'_>, Value)) -> Value {
+        let (head, round, done) = (b.create_block(), b.create_block(), b.create_block());
+        let at = b.append_block_param(head,types::I64);
+        b.ins().jump(head,&[n.into()]);
+        b.switch_to_block(head);
+        let end = b.ins().iadd_imm_s(at,step);
+        let fits = b.ins().icmp(CC::UnsignedLessThanOrEqual,end,length);
+        b.ins().brif(fits,round,&[],done,&[]);
+        b.switch_to_block(round);
+        each(b,at);
+        b.ins().jump(head,&[end.into()]);
+        b.switch_to_block(done);
+        at
+    }
+
+    fn copy_body(b: &mut FunctionBuilder<'_>, p: &[Value]) {
+        let &[to_base, to, to_mask, from_base, from, from_mask, length] = p else { unreachable!() };
+        let copy = |b: &mut FunctionBuilder<'_>, n: Value, ty: Type| {
+            let source = Self::at(b,from_base,from,n,from_mask);
+            let value = b.ins().load(ty,MemFlagsData::new(),source,0);
+            let target = Self::at(b,to_base,to,n,to_mask);
+            b.ins().store(MemFlagsData::new(),value,target,0);
+        };
+        // A range that moves up is copied from its end, so that nothing is written before it is read.
+        let same = b.ins().icmp(CC::Equal,to_base,from_base);
+        let above = b.ins().icmp(CC::UnsignedGreaterThan,to,from);
+        let down = b.ins().band(same,above);
+        let (upward, downward, done) = (b.create_block(), b.create_block(), b.create_block());
+        let zero = b.ins().iconst(types::I64,0);
+        b.ins().brif(down,downward,&[],upward,&[]);
+        b.switch_to_block(upward);
+        let n = Self::up(b,zero,length,8,|b,n| copy(b,n,types::I64));
+        Self::up(b,n,length,1,|b,n| copy(b,n,types::I8));
+        b.ins().jump(done,&[]);
+        b.switch_to_block(downward);
+        let mut left = length;
+        for (step, ty) in [(8, types::I64), (1, types::I8)] {
+            let (head, round, next) = (b.create_block(), b.create_block(), b.create_block());
+            let n = b.append_block_param(head,types::I64);
+            b.ins().jump(head,&[left.into()]);
+            b.switch_to_block(head);
+            let enough = b.ins().icmp_imm_s(CC::UnsignedGreaterThanOrEqual,n,step);
+            b.ins().brif(enough,round,&[],next,&[]);
+            b.switch_to_block(round);
+            let n_less = b.ins().iadd_imm_s(n,-step);
+            copy(b,n_less,ty);
+            b.ins().jump(head,&[n_less.into()]);
+            b.switch_to_block(next);
+            left = n;
+        }
+        b.ins().jump(done,&[]);
+        b.switch_to_block(done);
+        b.ins().return_(&[zero]);
+    }
+
+    fn compare_body(b: &mut FunctionBuilder<'_>, p: &[Value]) {
+        let &[base, left, right, mask, length] = p else { unreachable!() };
+        let differ = b.create_block();
+        let (x, y) = (b.append_block_param(differ,types::I64), b.append_block_param(differ,types::I64));
+        let zero = b.ins().iconst(types::I64,0);
+        let each = |b: &mut FunctionBuilder<'_>, n: Value, ty: Type| {
+            let (x, y) = (Self::at(b,base,left,n,mask), Self::at(b,base,right,n,mask));
+            let (mut x, mut y) = (b.ins().load(ty,MemFlagsData::new(),x,0), b.ins().load(ty,MemFlagsData::new(),y,0));
+            // The first byte counts most.
+            if ty == types::I64 { (x, y) = (b.ins().bswap(x), b.ins().bswap(y)); }
+            else { (x, y) = (b.ins().uextend(types::I64,x), b.ins().uextend(types::I64,y)); }
+            let same = b.ins().icmp(CC::Equal,x,y);
+            let next = b.create_block();
+            b.ins().brif(same,next,&[],differ,&[x.into(),y.into()]);
+            b.switch_to_block(next);
+        };
+        let n = Self::up(b,zero,length,8,|b,n| each(b,n,types::I64));
+        Self::up(b,n,length,1,|b,n| each(b,n,types::I8));
+        b.ins().return_(&[zero]);
+        b.switch_to_block(differ);
+        let less = b.ins().icmp(CC::UnsignedLessThan,x,y);
+        let (minus, one) = (constant(b,types::I64,-1), constant(b,types::I64,1));
+        let result = b.ins().select(less,minus,one);
+        b.ins().return_(&[result]);
+    }
+
+    /// The length is a multiple of 8.
+    fn clear_body(b: &mut FunctionBuilder<'_>, p: &[Value]) {
+        let &[base, from, mask, length] = p else { unreachable!() };
+        let zero = b.ins().iconst(types::I64,0);
+        Self::up(b,zero,length,8,|b,n| {
+            let at = Self::at(b,base,from,n,mask);
+            b.ins().store(MemFlagsData::new(),zero,at,0);
+        });
+        b.ins().return_(&[zero]);
+    }
+}
+
+impl TurnMemory {
+    fn get(&self, b: &mut FunctionBuilder<'_>, at: i32) -> Value { b.ins().stack_load(types::I64,types::I64,self.state,at) }
+    fn set(&self, b: &mut FunctionBuilder<'_>, at: i32, value: Value) { b.ins().stack_store(types::I64,value,self.state,at); }
+    fn range(&self, at: Value) -> Range { Range { base: self.base, at, mask: self.mask } }
+
+    /// Whether the range is not all in use. An offset or a length below zero is a very large one here, and no sum can wrap.
+    fn outside(&self, b: &mut FunctionBuilder<'_>, at: Value, length: Value) -> Value {
+        let used = self.get(b,USED);
+        let end = b.ins().iadd(at,length);
+        let bad = [at, length, end].map(|n| b.ins().icmp(CC::UnsignedGreaterThan,n,used));
+        let some = b.ins().bor(bad[0],bad[1]);
+        b.ins().bor(some,bad[2])
+    }
+
+    /// Takes zeroed memory and gives its offset.
+    fn take(&self, b: &mut FunctionBuilder<'_>, size: Value, abi: Abi) -> Value {
+        let bad = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,size,self.mask + 1);
+        guard(b,bad,9,abi);
+        let size = whole_words(b,size);
+        let old = self.get(b,USED);
+        let used = b.ins().iadd(old,size);
+        let bad = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,used,self.mask + 1);
+        guard(b,bad,9,abi);
+        let mask = constant(b,types::I64,self.mask);
+        b.ins().call(self.bulk.clear,&[self.base,old,mask,size]);
+        self.set(b,USED,used);
+        old
+    }
+
+    /// Starts a turn, or its start step, with a tail at offset 0.
+    fn begin(&self, b: &mut FunctionBuilder<'_>, host: Host, from: Range) {
+        let zero = b.ins().iconst(types::I64,0);
+        let used = whole_words(b,self.tail);
+        self.set(b,USED,used);
+        self.set(b,REPLY,zero);
+        self.set(b,REPLY + 8,zero);
+        if self.most > 0 {
+            let about = b.ins().load(types::I64,MemFlagsData::trusted(),host.instance,self.about);
+            self.set(b,COMMITTED,about);
+        }
+        // The bytes after the tail, up to a whole word. Without a tail this is a word that is not in use.
+        let last = b.ins().iadd_imm_s(used,-8);
+        let last = b.ins().band_imm_s(last,self.mask);
+        let last = b.ins().iadd(self.base,last);
+        b.ins().store(MemFlagsData::new(),zero,last,0);
+        self.bulk.copy(b,self.range(zero),from,self.tail);
+    }
+
+    /// One of the two places of the kept tail, 0 or 1.
+    fn place(&self, b: &mut FunctionBuilder<'_>, which: Value) -> Range {
+        let offset = b.ins().imul_imm_s(which,self.most + 8);
+        let base = b.ins().iadd(self.places,offset);
+        let zero = b.ins().iconst(types::I64,0);
+        Range { base, at: zero, mask: self.most - 1 }
+    }
+}
+
+/// Rounds up to a multiple of 8.
+fn whole_words(b: &mut FunctionBuilder<'_>, n: Value) -> Value {
+    let n = b.ins().iadd_imm_s(n,7);
+    b.ins().band_imm_s(n,-8)
 }
 
 /// What a tenant turn needs for host calls. None of it is reachable by guest loads and stores.
@@ -338,6 +570,13 @@ fn slots(b: &mut FunctionBuilder<'_>, count: u32) -> StackSlot {
 /// Host address of a guest access of `bytes` bytes. Only the offset comes from the guest.
 fn address(b: &mut FunctionBuilder<'_>, ptr: Type, frame: Option<Frame>, offset: Option<Value>, bytes: u32, atomic: bool, abi: Abi) -> Result<Value, String> {
     let (frame, offset) = (frame.ok_or("memory")?, offset.ok_or("addr")?);
+    if let Some(turn) = frame.turn {
+        let bytes = b.ins().iconst(types::I64,i64::from(bytes));
+        let bad = turn.outside(b,offset,bytes);
+        guard(b,bad,3,abi);
+        let offset = b.ins().band_imm_s(offset,turn.mask);
+        return Ok(b.ins().iadd(turn.base,offset));
+    }
     let bad = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,offset,i64::from(frame.size - bytes));
     guard(b,bad,3,abi);
     if atomic {
@@ -362,12 +601,30 @@ fn one(results: Vec<Value>) -> Result<Value, String> {
     Ok(*result)
 }
 
+/// A tail to send: an offset and a length in the memory of the turn.
+type Sent = Option<(TurnMemory, Value, Value)>;
+
 /// Write a message where a turn puts what it sends, and give its length. The words are ready before anything is written.
-fn message(b: &mut FunctionBuilder<'_>, host: Host, shape: Shape, start: bool, words: &[Value]) -> Value {
-    let header = constant(b,types::I64,shape.header(start) as i64);
+fn message(b: &mut FunctionBuilder<'_>, host: Host, shape: Shape, start: bool, words: &[Value], tail: Sent) -> Value {
+    let header = constant(b,types::I64,(shape.header(start) | if tail.is_some() { TAIL_BIT } else { 0 }) as i64);
     b.ins().store(MemFlagsData::new(),header,host.output_ptr,0);
     for (n, word) in words.iter().enumerate() { b.ins().store(MemFlagsData::new(),*word,host.output_ptr,8 + 8 * n as i32); }
-    b.ins().iconst(types::I32,i64::from(shape.bytes()))
+    let Some((turn, at, length)) = tail else { return b.ins().iconst(types::I32,i64::from(shape.bytes())) };
+    // There is room for a tail as large as the memory.
+    let base = b.ins().iadd_imm_s(host.output_ptr,i64::from(shape.bytes()));
+    let zero = b.ins().iconst(types::I64,0);
+    turn.bulk.copy(b,Range { base, at: zero, mask: turn.mask },turn.range(at),length);
+    let length = b.ins().iadd_imm_s(length,i64::from(shape.bytes()));
+    b.ins().ireduce(types::I32,length)
+}
+
+/// Takes the length and the offset of a tail from the stack.
+fn tail(b: &mut FunctionBuilder<'_>, turn: TurnMemory, stack: &mut Vec<Value>, abi: Abi) -> Result<(Value, Value), String> {
+    let length = stack.pop().ok_or("length")?;
+    let at = stack.pop().ok_or("offset")?;
+    let bad = turn.outside(b,at,length);
+    guard(b,bad,3,abi);
+    Ok((at, length))
 }
 
 /// Takes the words of a message from the stack. A reference is read from the slot that the program names, and is 0 if that is empty.
@@ -465,30 +722,44 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: &[Step], frame: Option<Fr
                     host_call(b,host,host.send,SEND,&[target,host.output,length])
                 })?);
             }
-            SendWords(shape) => {
+            SendWords(shape) | SendTail(shape) => {
                 let host = frame.and_then(|f| f.host).ok_or("host")?;
+                let sent = match op {
+                    SendTail(_) => { let turn = frame.and_then(|f| f.turn).ok_or("turn")?; let (at, length) = tail(b,turn,&mut stack,abi)?; Some((turn, at, length)) }
+                    _ => None,
+                };
                 let words = operands(b,host,shape,&mut stack,abi)?;
                 let slot = stack.pop().ok_or("slot")?;
                 let at = actor_slot(b,host,slot,abi);
                 stack.push(with_actor(b,at,|b,target| {
-                    let length = message(b,host,shape,false,&words);
+                    let length = message(b,host,shape,false,&words,sent);
                     host_call(b,host,host.send,SEND,&[target,host.output,length])
                 })?);
             }
-            SpawnWords(kind, shape) => {
+            SpawnWords(kind, shape) | SpawnTail(kind, _, shape) => {
                 let host = frame.and_then(|f| f.host).ok_or("host")?;
+                let sent = match op {
+                    SpawnTail(_, most, _) => { let turn = frame.and_then(|f| f.turn).ok_or("turn")?; let (at, length) = tail(b,turn,&mut stack,abi)?; Some((turn, at, length, most)) }
+                    _ => None,
+                };
                 let words = operands(b,host,shape,&mut stack,abi)?;
                 let slot = stack.pop().ok_or("slot")?;
                 let at = actor_slot(b,host,slot,abi);
+                let (ask, next) = (b.create_block(), b.create_block());
+                let result = b.append_block_param(next,types::I32);
+                let (yes, no) = (b.ins().iconst(types::I32,1), b.ins().iconst(types::I32,0));
+                if let Some((_, _, length, most)) = sent {
+                    let long = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,length,1 << most);
+                    b.ins().brif(long,next,&[no.into()],ask,&[]);
+                } else { b.ins().jump(ask,&[]); }
+                b.switch_to_block(ask);
                 let kind = b.ins().iconst(types::I32,i64::from(kind));
                 let actor = host_call(b,host,host.spawn,SPAWN,&[kind]).ok_or("spawn")?;
                 // The actor is in its slot only once it has its arguments. One that cannot get them never runs.
-                let (made, filled, refused, next) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
-                let result = b.append_block_param(next,types::I32);
-                let (yes, no) = (b.ins().iconst(types::I32,1), b.ins().iconst(types::I32,0));
+                let (made, filled, refused) = (b.create_block(), b.create_block(), b.create_block());
                 b.ins().brif(actor,made,&[],next,&[no.into()]);
                 b.switch_to_block(made);
-                let length = message(b,host,shape,true,&words);
+                let length = message(b,host,shape,true,&words,sent.map(|(turn, at, length, _)| (turn, at, length)));
                 let accepted = host_call(b,host,host.send,SEND,&[actor,host.output,length]).ok_or("send")?;
                 b.ins().brif(accepted,filled,&[],refused,&[]);
                 b.switch_to_block(filled);
@@ -597,6 +868,96 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: &[Step], frame: Option<Fr
                 let lost = b.ins().icmp(CC::NotEqual,back,v);
                 guard(b,lost,2,abi);
                 stack.push(low);
+            }
+            Take => {
+                let turn = frame.and_then(|f| f.turn).ok_or("turn")?;
+                let size = stack.pop().ok_or("size")?;
+                stack.push(turn.take(b,size,abi));
+            }
+            Used => stack.push(frame.and_then(|f| f.turn).ok_or("turn")?.get(b,USED)),
+            Release => {
+                let turn = frame.and_then(|f| f.turn).ok_or("turn")?;
+                let less = stack.pop().ok_or("mark")?;
+                let used = turn.get(b,USED);
+                let more = b.ins().icmp(CC::UnsignedGreaterThan,less,used);
+                let odd = b.ins().band_imm_s(less,7);
+                let odd = b.ins().icmp_imm_s(CC::NotEqual,odd,0);
+                let bad = b.ins().bor(more,odd);
+                guard(b,bad,3,abi);
+                turn.set(b,USED,less);
+            }
+            LoadByte => {
+                let p = address(b,ptr,frame,stack.pop(),1,false,abi)?;
+                let value = b.ins().load(types::I8,MemFlagsData::new(),p,0);
+                stack.push(b.ins().uextend(types::I64,value));
+            }
+            StoreByte => {
+                let value = stack.pop().ok_or("store")?;
+                let p = address(b,ptr,frame,stack.pop(),1,false,abi)?;
+                let value = b.ins().ireduce(types::I8,value);
+                b.ins().store(MemFlagsData::new(),value,p,0);
+            }
+            Copy => {
+                let turn = frame.and_then(|f| f.turn).ok_or("turn")?;
+                let length = stack.pop().ok_or("length")?;
+                let from = stack.pop().ok_or("source")?;
+                let to = stack.pop().ok_or("destination")?;
+                for at in [from, to] { let bad = turn.outside(b,at,length); guard(b,bad,3,abi); }
+                turn.bulk.copy(b,turn.range(to),turn.range(from),length);
+            }
+            Compare => {
+                let turn = frame.and_then(|f| f.turn).ok_or("turn")?;
+                let length = stack.pop().ok_or("length")?;
+                let right = stack.pop().ok_or("right")?;
+                let left = stack.pop().ok_or("left")?;
+                for at in [right, left] { let bad = turn.outside(b,at,length); guard(b,bad,3,abi); }
+                let mask = constant(b,types::I64,turn.mask);
+                let call = b.ins().call(turn.bulk.compare,&[turn.base,left,right,mask,length]);
+                stack.push(b.inst_results(call)[0]);
+            }
+            Tail => stack.push(frame.and_then(|f| f.turn).ok_or("turn")?.tail),
+            ReplyTail => {
+                let turn = frame.and_then(|f| f.turn).ok_or("turn")?;
+                let (at, length) = tail(b,turn,&mut stack,abi)?;
+                let bytes = b.ins().iadd_imm_s(length,turn.reply);
+                let bad = b.ins().icmp(CC::UnsignedGreaterThan,bytes,turn.capacity);
+                guard(b,bad,5,abi);
+                turn.set(b,REPLY,at);
+                turn.set(b,REPLY + 8,length);
+            }
+            KeptGet(n) => {
+                let (turn, host) = frame.and_then(|f| f.turn.zip(f.host)).ok_or("turn")?;
+                stack.push(b.ins().load(types::I64,MemFlagsData::trusted(),host.instance,turn.kept + 8 * i32::from(n)));
+            }
+            KeptSet(n) => {
+                let (turn, host) = frame.and_then(|f| f.turn.zip(f.host)).ok_or("turn")?;
+                let value = stack.pop().ok_or("kept")?;
+                b.ins().store(MemFlagsData::trusted(),value,host.instance,turn.kept + 8 * i32::from(n));
+            }
+            KeptTail => {
+                let (turn, host) = frame.and_then(|f| f.turn.zip(f.host)).ok_or("turn")?;
+                let about = b.ins().load(types::I64,MemFlagsData::trusted(),host.instance,turn.about);
+                let length = b.ins().band_imm_s(about,i64::from(u32::MAX));
+                let which = b.ins().ushr_imm_s(about,32);
+                let at = turn.take(b,length,abi);
+                let place = turn.place(b,which);
+                turn.bulk.copy(b,turn.range(at),place,length);
+                stack.extend([at, length]);
+            }
+            KeepTail => {
+                let (turn, host) = frame.and_then(|f| f.turn.zip(f.host)).ok_or("turn")?;
+                let (at, length) = tail(b,turn,&mut stack,abi)?;
+                let bad = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,length,turn.most);
+                guard(b,bad,9,abi);
+                // The place that the last commit does not use. It counts only once this turn commits.
+                let which = turn.get(b,COMMITTED);
+                let which = b.ins().ushr_imm_s(which,32);
+                let which = b.ins().bxor_imm_s(which,1);
+                let place = turn.place(b,which);
+                turn.bulk.copy(b,place,turn.range(at),length);
+                let which = b.ins().ishl_imm_s(which,32);
+                let about = b.ins().bor(which,length);
+                b.ins().store(MemFlagsData::trusted(),about,host.instance,turn.about);
             }
             Fail => {
                 let always = b.ins().iconst(types::I32,1);
@@ -775,31 +1136,60 @@ fn define(module: &mut ObjectModule, ctx: &mut cranelift_codegen::Context, id: F
     Ok(())
 }
 
+/// v9. Room for the longest message with a tail as large as the memory. A turn has this much for what it gets, the same for what it
+/// sends and for its reply, and then its memory. A masked access of eight bytes may end seven bytes behind a tail of full size.
+fn tail_room(memory: u32) -> u32 { (8 + 8 * WORDS as u32).next_multiple_of(16) + memory }
+
 /// Writes the `OresVmGuestKind` of a program, apart from the address of its turn.
 fn kind_row(kinds: &mut [u8], i: usize, program: &Program, slots: u32) {
     let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 } | if program.commits { COMMITS } else { 0 };
     let started = Started::of(program, slots);
-    let stored = if program.commits { Store::bytes(program.kept,started.kept,program.parallel) } else { 0 };
-    let scratch = if program.words.is_some() { TENANT_WORDS_SCRATCH_BYTES } else { TENANT_SCRATCH_BYTES };
+    let tails = program.words.as_ref().and_then(|words| words.tails);
+    let in_memory = if tails.is_some() { 0 } else { program.kept };
+    let stored = if program.commits { Store::bytes(in_memory,started.kept,program.parallel) + tails.map_or(0,|tails| Places::of(tails).bytes) } else { 0 };
+    let scratch = match (tails, &program.words) {
+        (Some(_), _) => 2 * tail_room(program.memory) + program.memory + TENANT_PADDING_BYTES,
+        (None, Some(_)) => TENANT_WORDS_SCRATCH_BYTES,
+        (None, None) => TENANT_SCRATCH_BYTES,
+    };
+    let state = if tails.is_some() { 0 } else { program.memory + TENANT_PADDING_BYTES };
     // turn, state, heap, scratch, instance, stored, flags
-    for (field, value) in [program.memory + TENANT_PADDING_BYTES, 0, scratch, started.instance, stored, flags].into_iter().enumerate() {
+    for (field, value) in [state, 0, scratch, started.instance, stored, flags].into_iter().enumerate() {
         let at = i * 32 + 8 + field * 4;
         kinds[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 }
 
-/// Where the instance of an actor has what its start step needs, after the actor slots. `kept` bytes of the instance are part of
-/// the state: the slots, the arguments and a word that is 1 once the step has succeeded. The word after them is not: it is 1 once
-/// the step has run since the last restart.
-struct Started { arguments: u32, done: u32, begun: u32, kept: u32, instance: u32 }
+/// Where v9 stores tails, after the two copies of the other state: two places for the kept one, and one for that of the start
+/// arguments. Each has eight bytes more than it may use.
+struct Places { start: u32, bytes: u32 }
+impl Places {
+    fn of(tails: Tails) -> Places {
+        let place = |log2: Option<u8>| log2.map_or(0,|n| (1 << n) + 8);
+        let start = 2 * place(tails.kept);
+        Places { start, bytes: start + place(tails.start) }
+    }
+}
+
+/// Where the instance of an actor has what it keeps, after the actor slots. `kept` bytes of the instance are part of the state: the
+/// slots, the arguments of the start step, the length of their tail, a word that is 1 once the step has succeeded, and from v9 on the
+/// kept words and one about the kept tail. That one has the length below and the place above. The word at `begun` is not part of
+/// it: it is 1 once the step has run since the last restart.
+struct Started { arguments: u32, tail: u32, done: u32, words: u32, about: u32, begun: u32, kept: u32, instance: u32 }
 
 impl Started {
     fn of(program: &Program, slots: u32) -> Started {
-        let Some(start) = program.words.as_ref().and_then(|words| words.start.as_ref()) else {
-            return Started { arguments: slots, done: slots, begun: slots, kept: slots, instance: slots };
-        };
-        let done = slots + 8 * u32::from(start.arguments.words);
-        Started { arguments: slots, done, begun: done + 8, kept: done + 8, instance: done + 16 }
+        let tails = program.words.as_ref().and_then(|words| words.tails);
+        let start = program.words.as_ref().and_then(|words| words.start.as_ref());
+        let mut next = slots;
+        let mut place = |bytes| { let at = next; next += bytes; at };
+        let arguments = place(start.map_or(0,|start| 8 * u32::from(start.arguments.words)));
+        let tail = place(if tails.is_some_and(|tails| tails.start.is_some()) { 8 } else { 0 });
+        let done = place(if start.is_some() { 8 } else { 0 });
+        let words = place(if tails.is_some() { program.kept } else { 0 });
+        let about = place(if tails.is_some_and(|tails| tails.kept.is_some()) { 8 } else { 0 });
+        let begun = place(if start.is_some() { 8 } else { 0 });
+        Started { arguments, tail, done, words, about, begun, kept: begun, instance: next }
     }
 }
 
@@ -811,7 +1201,7 @@ struct Turn {
 
 /// A turn of a v8 program. An actor with a start step gets its arguments as its first message. They are kept before the step
 /// runs, so that it can run again with them after a restart. That happens before the next message, in the same turn.
-fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Program, declared: &Words, turn: Turn, slot_bytes: u32) -> Result<(), String> {
+fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Program, declared: &Words, turn: Turn, slot_bytes: u32, bulk: Option<Bulk>) -> Result<(), String> {
     let ptr = types::I64;
     let mut at = |offset| { let wide = b.ins().uextend(ptr,offset); b.ins().iadd(turn.cage,wide) };
     // These three offsets come from the host, not the guest.
@@ -825,31 +1215,52 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
     let room = sends.chain([8 * u32::from(declared.reply)]).max().unwrap_or(0);
     let short = b.ins().icmp_imm_s(CC::UnsignedLessThan,turn.capacity,i64::from(room));
     guard(b,short,5,Abi::Tenant);
+    let tails = declared.tails.zip(bulk);
+    if tails.is_some() {
+        // Before anything else, because what this turn sends comes right after it.
+        let long = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,turn.input_length,i64::from(tail_room(program.memory)));
+        guard(b,long,4,Abi::Tenant);
+    }
 
     let host = Host::new(b,module,turn.api,turn.instance,turn.myself,turn.output,output_ptr);
     let started = Started::of(program,slot_bytes);
     let failed = b.create_block();
     let abi = Abi::Restart(failed);
     let store = Store {
-        base: b.ins().iadd_imm_s(turn.instance,i64::from(started.instance)), memory, instance: turn.instance, kept: program.kept, slots: started.kept,
+        base: b.ins().iadd_imm_s(turn.instance,i64::from(started.instance)), memory, instance: turn.instance,
+        kept: if tails.is_some() { 0 } else { program.kept }, slots: started.kept,
     };
-    let locals = slots(b,1024);
-    let frame = |words, first| Frame {
+    let locals = slots(b,if tails.is_some() { declared.locals } else { 1024 });
+    let input_length = b.ins().uextend(ptr,turn.input_length);
+    let given = b.ins().iadd_imm_s(input_length,-i64::from(declared.message.bytes()));
+    // The memory of a v9 turn and where tails are stored. It starts with the tail of this turn's message.
+    let places = tails.map(|(tails, _)| (Places::of(tails), b.ins().iadd_imm_s(store.base,i64::from(Store::bytes(0,started.kept,program.parallel)))));
+    let own = tails.map(|(tails, bulk)| TurnMemory {
+        base: b.ins().iadd_imm_s(input,2 * i64::from(tail_room(program.memory))), mask: i64::from(program.memory - 1),
+        state: b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot,32,3)),
+        tail: if tails.message { given } else { b.ins().iconst(ptr,0) },
+        capacity: b.ins().uextend(ptr,turn.capacity), reply: 8 * i64::from(declared.reply),
+        kept: started.words as i32, about: started.about as i32,
+        places: places.as_ref().map_or(store.base,|(_, at)| *at), most: tails.kept.map_or(0,|n| 1 << n), bulk,
+    });
+    let frame = |words, first, turn: Option<TurnMemory>| Frame {
         memory: Memory::Base(memory), size: program.memory, mask: i64::from(program.memory - 1), slots: locals, input: None,
-        words: Some((words, first)), host: Some(host),
+        words: Some((words, first)), host: Some(host), turn,
     };
-    let clears = program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps)).any(Step::writes_memory);
+    let clears = tails.is_none() && program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps)).any(Step::writes_memory);
     let commit = |b: &mut FunctionBuilder<'_>, version: Option<Value>, fault: &dyn Fn(&mut FunctionBuilder<'_>)| {
         let next = match version { Some(version) => store.write(b,version,fault), None => b.ins().iconst(types::I32,1) };
         let at = b.ins().iconst(types::I32,0);
         host_call(b,host,host.commit,COMMIT,&[at,next]);
     };
     // The length first, because a shorter input has no such words.
-    let expect = |b: &mut FunctionBuilder<'_>, shape: Shape, start: bool| {
-        let wrong = b.ins().icmp_imm_s(CC::NotEqual,turn.input_length,i64::from(shape.bytes()));
+    let expect = |b: &mut FunctionBuilder<'_>, shape: Shape, start: bool, most: Option<u32>| {
+        // With a tail it may be longer, up to `most` bytes. A shorter one wraps to a very large number.
+        let more = b.ins().iadd_imm_s(input_length,-i64::from(shape.bytes()));
+        let wrong = b.ins().icmp_imm_s(CC::UnsignedGreaterThan,more,i64::from(most.unwrap_or(0)));
         guard(b,wrong,4,Abi::Tenant);
         let header = b.ins().load(types::I64,MemFlagsData::new(),input,0);
-        let expected = constant(b,types::I64,shape.header(start) as i64);
+        let expected = constant(b,types::I64,(shape.header(start) | if most.is_some() { TAIL_BIT } else { 0 }) as i64);
         let wrong = b.ins().icmp(CC::NotEqual,header,expected);
         guard(b,wrong,4,Abi::Tenant);
     };
@@ -864,17 +1275,30 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
     if let Some(start) = start {
         let (arrive, again, begin) = (b.create_block(), b.create_block(), b.create_block());
         // Whether this turn's message is the arguments.
-        let own = b.append_block_param(begin,types::I32);
+        let arrived = b.append_block_param(begin,types::I32);
         let (yes, no) = (b.ins().iconst(types::I32,1), b.ins().iconst(types::I32,0));
+        let most = tails.and_then(|(tails, _)| tails.start).map(|n| 1 << n);
+        // What the start step gets as its tail, and where that is stored.
+        let stored = own.zip(most).map(|(own, most)| {
+            let at = places.as_ref().map_or(0,|(places, _)| places.start);
+            let zero = b.ins().iconst(ptr,0);
+            (own, Range { base: b.ins().iadd_imm_s(own.places,i64::from(at)), at: zero, mask: i64::from(most) - 1 })
+        });
         let version = b.ins().atomic_load(types::I32,MemFlagsData::trusted(),store.base);
         b.ins().brif(version,again,&[],arrive,&[]);
 
         b.switch_to_block(arrive);
-        expect(b,start.arguments,true);
+        expect(b,start.arguments,true,most);
         let version = store.begin(b,program.memory,clears);
         let arguments = b.ins().iadd_imm_s(turn.instance,i64::from(started.arguments));
         let words = b.ins().iadd_imm_s(input,8);
         copy(b,arguments,words,8 * u32::from(start.arguments.words));
+        if let Some((own, place)) = stored {
+            let length = b.ins().iadd_imm_s(input_length,-i64::from(start.arguments.bytes()));
+            let base = b.ins().iadd_imm_s(input,i64::from(start.arguments.bytes()));
+            own.bulk.copy(b,place,Range { base, at: place.at, mask: own.mask },length);
+            b.ins().store(MemFlagsData::trusted(),length,turn.instance,started.tail as i32);
+        }
         commit(b,Some(version),&|_| {});
         b.ins().jump(begin,&[yes.into()]);
 
@@ -888,13 +1312,23 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
         let done = b.ins().load(types::I32,MemFlagsData::trusted(),turn.instance,started.done as i32);
         let first = b.ins().icmp_imm_s(CC::Equal,done,0);
         let first = b.ins().uextend(types::I32,first);
-        if !body(b,ptr,&start.steps,Some(frame(arguments,Some(first))),abi)?.is_empty() { return Err("result of the start step".into()); }
+        let own = own.map(|own| {
+            let zero = b.ins().iconst(ptr,0);
+            let (tail, from) = match stored {
+                Some((_, place)) => (b.ins().load(ptr,MemFlagsData::trusted(),turn.instance,started.tail as i32), place),
+                None => (zero, own.range(zero)),
+            };
+            let own = TurnMemory { tail, ..own };
+            own.begin(b,host,from);
+            own
+        });
+        if !body(b,ptr,&start.steps,Some(frame(arguments,Some(first),own)),abi)?.is_empty() { return Err("result of the start step".into()); }
         let one = b.ins().iconst(types::I64,1);
         b.ins().store(MemFlagsData::trusted(),one,turn.instance,started.done as i32);
         commit(b,Some(version),&|b| fault(b,start.arguments,arguments));
         b.ins().store(MemFlagsData::trusted(),one,turn.instance,started.begun as i32);
         let started = b.create_block();
-        b.ins().brif(own,started,&[],ordinary,&[]);
+        b.ins().brif(arrived,started,&[],ordinary,&[]);
         b.switch_to_block(started);
         let nothing = b.ins().iconst(types::I64,0);
         b.ins().return_(&[nothing]);
@@ -903,14 +1337,26 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
     }
 
     b.switch_to_block(ordinary);
-    expect(b,declared.message,false);
+    expect(b,declared.message,false,tails.filter(|(tails, _)| tails.message).map(|_| program.memory));
     let version = (!program.parallel).then(|| store.begin(b,program.memory,clears));
     let words = b.ins().iadd_imm_s(input,8);
-    let reply = body(b,ptr,&program.steps,Some(frame(words,None)),abi)?;
+    if let Some(own) = own {
+        let base = b.ins().iadd_imm_s(input,i64::from(declared.message.bytes()));
+        let at = b.ins().iconst(ptr,0);
+        own.begin(b,host,Range { base, at, mask: own.mask });
+    }
+    let reply = body(b,ptr,&program.steps,Some(frame(words,None,own)),abi)?;
     if reply.len() != usize::from(declared.reply) { return Err("reply".into()); }
     commit(b,version,&|b| fault(b,declared.message,words));
     for (n, word) in reply.iter().enumerate() { b.ins().store(MemFlagsData::new(),*word,output_ptr,8 * n as i32); }
-    let length = b.ins().iconst(types::I64,8 * reply.len() as i64);
+    let mut length = b.ins().iconst(types::I64,8 * reply.len() as i64);
+    if let Some(own) = own.filter(|_| tails.is_some_and(|(tails, _)| tails.reply)) {
+        let (from, tail) = (own.get(b,REPLY), own.get(b,REPLY + 8));
+        let base = b.ins().iadd_imm_s(output_ptr,own.reply);
+        let at = b.ins().iconst(ptr,0);
+        own.bulk.copy(b,Range { base, at, mask: own.mask },own.range(from),tail);
+        length = b.ins().iadd_imm_s(tail,own.reply);
+    }
     b.ins().return_(&[length]);
 
     b.switch_to_block(failed);
@@ -921,7 +1367,7 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
     Ok(())
 }
 
-/// Compile v3 to v8 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
+/// Compile v3 to v9 programs into one tenant VM guest module. Program `i` becomes actor kind `i`.
 ///
 /// The object exports `ores_vm_guest_module`. Guest memory is the actor's own state region inside
 /// the tenant's cage, so it persists between turns and is private to that actor. Each turn takes
@@ -931,7 +1377,8 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
 /// range, -8 a failure the program asked for or a wrong shift count. Up to v6, stores made before a trap remain.
 /// A v7 turn that traps leaves nothing of what it did, and the host restarts the actor, so there only -4 and -5
 /// come back. What the other turns keep is described in atto-assembly `spec/v7-actors.md`. v8 has messages of several words and
-/// a start step, described in `spec/v8-words.md`. Its replies are the words alone.
+/// a start step, described in `spec/v8-words.md`. Its replies are the words alone. v9 gives each turn its own memory, in the area that
+/// the host sets aside for what a turn gets and replies, and adds tails. See `spec/v9-memory.md`.
 ///
 /// Turns of one v5 to v8 actor may overlap unless the module asks for serial turns. They share memory and
 /// actor slots. Each has its own input, locals and reply.
@@ -958,17 +1405,24 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             Some(&3) => Program {
                 memory: 256, parallel: false, message: Width::I32, reply: Width::I32, commits: false, kept: 0, steps: plan(bytes)?, words: None,
             },
-            Some(4..=8) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3 to v8".into()),
+            Some(4..=9) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3 to v9".into()),
     })).collect::<Result<Vec<Program>, String>>()?;
+    let tails = |program: &Program| program.words.as_ref().and_then(|words| words.tails);
+    let bulk = if planned.iter().any(|program| tails(program).is_some()) { Some(Bulk::define(&mut module,&mut fbctx)?) } else { None };
     for (i, (bytes, program)) in programs.iter().zip(&planned).enumerate() {
         let start = program.words.as_ref().and_then(|words| words.start.as_ref());
         let steps = || program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps));
         // An actor with a start step has to get its arguments, and no other can take them.
         for step in steps() {
-            let (kind, given) = match step { Step::Spawn(kind) => (kind, None), Step::SpawnWords(kind, shape) => (kind, Some(*shape)), _ => continue };
+            let (kind, given) = match step { 
+                Step::Spawn(kind) => (kind, None),
+                Step::SpawnWords(kind, shape) => (kind, Some((*shape, None))),
+                Step::SpawnTail(kind, most, shape) => (kind, Some((*shape, Some(*most)))),
+                _ => continue,
+            };
             let kind = planned.get(usize::from(*kind)).ok_or("spawn of an unknown kind")?;
-            let wanted = kind.words.as_ref().and_then(|words| words.start.as_ref()).map(|start| start.arguments);
+            let wanted = kind.words.as_ref().and_then(|words| words.start.as_ref()).map(|start| (start.arguments, tails(kind).and_then(|tails| tails.start)));
             if given != wanted { return Err("spawn with other arguments than the start step takes".into()); }
         }
         let calls = steps().any(Step::uses_slots);
@@ -991,7 +1445,11 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
                 let turn = Turn {
                     api: params[0], instance: params[1], cage, myself: params[3], state, input, input_length, output, capacity,
                 };
-                words_turn(&mut b, &mut module, program, words, turn, instance)?;
+                let bulk = bulk.map(|ids| {
+                    let [copy, compare, clear] = ids.map(|id| module.declare_func_in_func(id,b.func));
+                    Bulk { copy, compare, clear }
+                });
+                words_turn(&mut b, &module, program, words, turn, instance, bulk)?;
                 b.seal_all_blocks();
                 b.finalize(config);
                 define(&mut module, &mut ctx, id)?;
@@ -1017,7 +1475,7 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
             let frame = Frame {
                 memory: Memory::Base(memory), size: program.memory,
                 mask: i64::from(program.memory - 1), slots: slots(&mut b,256),
-                input: asks.then_some(word), words: None, host,
+                input: asks.then_some(word), words: None, host, turn: None,
             };
             let store = Store {
                 base: b.ins().iadd_imm_s(params[1],i64::from(instance)), memory, instance: params[1], kept: program.kept, slots: instance,
