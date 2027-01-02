@@ -937,7 +937,8 @@ fn body(b: &mut FunctionBuilder<'_>, ptr: Type, steps: &[Step], frame: Option<Fr
             KeptTail => {
                 let (turn, host) = frame.and_then(|f| f.turn.zip(f.host)).ok_or("turn")?;
                 let about = b.ins().load(types::I64,MemFlagsData::trusted(),host.instance,turn.about);
-                let length = b.ins().band_imm_s(about,i64::from(u32::MAX));
+                let low = constant(b,types::I64,i64::from(u32::MAX));
+                let length = b.ins().band(about,low);
                 let which = b.ins().ushr_imm_s(about,32);
                 let at = turn.take(b,length,abi);
                 let place = turn.place(b,which);
