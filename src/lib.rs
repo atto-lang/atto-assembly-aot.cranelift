@@ -1392,7 +1392,6 @@ fn words_turn(b: &mut FunctionBuilder<'_>, module: &ObjectModule, program: &Prog
 /// [`ARTIFACT_MARK`] and the [`tenant_artifact_key`] of these programs. The host must check it before
 /// it loads the linked library.
 pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
-    if !(1..=64).contains(&programs.len()) { return Err("program count".into()); }
     if cfg!(target_endian="big") { return Err("little endian required".into()); }
     let mut module = object(true)?;
     let key = artifact_key(programs, module.isa());
@@ -1402,31 +1401,11 @@ pub fn compile_tenant_module(programs: &[&[u8]]) -> Result<Vec<u8>, String> {
     let mut kinds = vec![0u8; programs.len() * 32];
     let mut turns = Vec::new();
     let mut fbctx = FunctionBuilderContext::new();
-    let planned = programs.iter().map(|bytes| Ok(match bytes.get(4) {
-            Some(&3) => Program {
-                memory: 256, parallel: false, message: Width::I32, reply: Width::I32, commits: false, kept: 0, steps: plan(bytes)?, words: None,
-            },
-            Some(4..=9) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3 to v9".into()),
-    })).collect::<Result<Vec<Program>, String>>()?;
+    let planned = structured::plan_tenant_module(programs)?;
     let tails = |program: &Program| program.words.as_ref().and_then(|words| words.tails);
     let bulk = if planned.iter().any(|program| tails(program).is_some()) { Some(Bulk::define(&mut module,&mut fbctx)?) } else { None };
     for (i, (bytes, program)) in programs.iter().zip(&planned).enumerate() {
-        let start = program.words.as_ref().and_then(|words| words.start.as_ref());
-        let steps = || program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps));
-        // An actor with a start step has to get its arguments, and no other can take them.
-        for step in steps() {
-            let (kind, given) = match step { 
-                Step::Spawn(kind) => (kind, None),
-                Step::SpawnWords(kind, shape) => (kind, Some((*shape, None))),
-                Step::SpawnTail(kind, most, shape) => (kind, Some((*shape, Some(*most)))),
-                _ => continue,
-            };
-            let kind = planned.get(usize::from(*kind)).ok_or("spawn of an unknown kind")?;
-            let wanted = kind.words.as_ref().and_then(|words| words.start.as_ref()).map(|start| (start.arguments, tails(kind).and_then(|tails| tails.start)));
-            if given != wanted { return Err("spawn with other arguments than the start step takes".into()); }
-        }
-        let calls = steps().any(Step::uses_slots);
+        let calls = program.bodies().flatten().any(Step::uses_slots);
         let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
         let mut ctx = module.make_context();
         // host, instance, cage, self, state, input, input_length, output, output_capacity
